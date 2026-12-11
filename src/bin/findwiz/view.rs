@@ -1208,7 +1208,7 @@ mod tests {
     fn result_row_labels_do_not_change_interaction_spacing() {
         let context = egui::Context::default();
         let mut rows = Vec::new();
-        context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_ui(egui::RawInput::default(), |ui| {
             for index in 0..3 {
                 let hit = SearchHit {
                     path: PathBuf::from("a long directory name".repeat(4))
