@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#16141e">
+  <title>FindWiz – Indexed File Search for Windows, macOS &amp; Linux</title>
+  <meta name="description" content="Find files and folders by name with FindWiz, a free local file search app and CLI for Windows, macOS, and Linux.">
+  <meta name="robots" content="index,follow,max-image-preview:large">
+  <link rel="canonical" href="https://linkek.github.io/FindWiz/">
+  <link rel="icon" type="image/svg+xml" href="assets/findwiz.svg">
+  <link rel="apple-touch-icon" href="assets/findwiz.png">
+  <link rel="stylesheet" href="assets/site.css">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="FindWiz">
+  <meta property="og:title" content="FindWiz – Indexed File Search for Windows, macOS &amp; Linux">
+  <meta property="og:description" content="Choose folders to index. Find files and folders by name from your desktop or terminal.">
+  <meta property="og:url" content="https://linkek.github.io/FindWiz/">
+  <meta property="og:image" content="https://linkek.github.io/FindWiz/assets/social-card.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="FindWiz file search beside an illustrative list of indexed files.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="FindWiz – Indexed File Search">
+  <meta name="twitter:description" content="Find files and folders by name from your desktop or terminal.">
+  <meta name="twitter:image" content="https://linkek.github.io/FindWiz/assets/social-card.png">
+  <meta name="twitter:image:alt" content="FindWiz file search beside an illustrative list of indexed files.">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "FindWiz",
+    "url": "https://linkek.github.io/FindWiz/",
+    "description": "A local filename search app and CLI for Windows, macOS, and Linux.",
+    "image": "https://linkek.github.io/FindWiz/assets/social-card.png",
+    "operatingSystem": ["Windows", "macOS", "Linux"],
+    "applicationCategory": "UtilitiesApplication",
+    "license": "https://github.com/Linkek/FindWiz/blob/main/LICENSE",
+    "downloadUrl": "https://github.com/Linkek/FindWiz/releases/latest",
+    "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD", "url": "https://github.com/Linkek/FindWiz/releases/latest"}
+  }
+  </script>
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="shell nav" aria-label="Main navigation">
+      <a class="brand" href="#top"><img src="assets/findwiz.svg" width="36" height="36" alt="">FindWiz</a>
+      <div class="nav-links">
+        <a class="desktop-nav" href="#how-it-works">How it works</a>
+        <a class="desktop-nav" href="#terminal">CLI</a>
+        <a href="https://github.com/Linkek/FindWiz">GitHub</a>
+        <a class="nav-download" href="#download">Download</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero shell" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow">Local file search</p>
+        <h1 id="hero-title">Find that file<span>.</span></h1>
+        <p class="hero-description">Type part of a filename to search the folders you’ve indexed, right from your desktop or terminal.</p>
+        <div class="hero-actions"><a class="button" href="#download">Get FindWiz</a><a href="#demo">Try the search</a></div>
+        <p class="availability">Free for Windows, macOS, and Linux</p>
+      </div>
+
+      <figure class="hero-demo" id="demo" aria-label="File search preview">
+        <div class="search-window">
+          <div class="window-header"><span><img src="assets/findwiz.svg" width="23" height="23" alt="">FindWiz</span><span class="preview-label">Sample index</span></div>
+          <div class="demo-body">
+            <label for="demo-query">Search sample files</label>
+            <div class="search-box">
+              <span class="search-icon" aria-hidden="true"></span>
+              <input id="demo-query" type="search" value="project" autocomplete="off" spellcheck="false" aria-controls="demo-results" disabled>
+            </div>
+            <div class="demo-filters" hidden>
+              <span>Try</span>
+              <button type="button" data-query="report">report</button>
+              <button type="button" data-query=".png">.png</button>
+              <button type="button" data-query="archive">archive</button>
+            </div>
+            <p class="result-count" id="result-count" aria-live="polite">4 matches</p>
+            <ul class="results" id="demo-results">
+              <li><span class="result-icon" aria-hidden="true"></span><span class="result-copy"><strong>Project brief.pdf</strong><small>Documents / Studio</small></span><span class="extension" aria-hidden="true">PDF</span></li>
+              <li><span class="result-icon folder" aria-hidden="true"></span><span class="result-copy"><strong>Project Atlas</strong><small>Documents / Studio</small></span><span class="extension" aria-hidden="true">Folder</span></li>
+              <li><span class="result-icon" aria-hidden="true"></span><span class="result-copy"><strong>project-roadmap.md</strong><small>Documents / Planning</small></span><span class="extension" aria-hidden="true">MD</span></li>
+              <li><span class="result-icon" aria-hidden="true"></span><span class="result-copy"><strong>project-cover.png</strong><small>Pictures / Studio</small></span><span class="extension" aria-hidden="true">PNG</span></li>
+            </ul>
+            <p class="empty-message" id="demo-empty" hidden>No sample files match. Try a different name or extension.</p>
+          </div>
+        </div>
+        <figcaption>This preview searches example files stored on this page.</figcaption>
+        <noscript><p class="noscript-note">Enable JavaScript to try the sample search.</p></noscript>
+      </figure>
+    </section>
+
+    <section class="workflow shell" id="how-it-works" aria-labelledby="workflow-title">
+      <div class="workflow-intro"><h2 id="workflow-title">How it works</h2><p>FindWiz keeps a local index of file and folder names, with their locations.</p></div>
+      <div class="feature-list">
+        <article class="feature"><span class="feature-icon result-icon folder" aria-hidden="true"></span><div><h3>Choose what to index</h3><p>Start with the folders you want to search. FindWiz indexes their file and folder names without reading file contents.</p></div></article>
+        <article class="feature"><span class="feature-icon search-icon" aria-hidden="true"></span><div><h3>Search by name</h3><p>Enter part of a file or folder name, or an extension. Each result shows where the item is located.</p></div></article>
+        <article class="feature"><span class="feature-icon refresh-icon" aria-hidden="true">↻</span><div><h3>Keep the index current</h3><p>Run FindWiz in the background to pick up changes. Enable startup if you want indexing to resume when you sign in.</p></div></article>
+      </div>
+    </section>
+
+    <section class="terminal-section" id="terminal" aria-labelledby="terminal-title">
+      <div class="terminal-layout shell">
+        <div><h2 id="terminal-title">Search from your terminal.</h2><p>The included <code>findwiz-cli</code> uses the same local index as the desktop app. Request JSON when you need results in a script.</p><a href="https://github.com/Linkek/FindWiz#command-line">Read the CLI guide</a></div>
+        <div class="terminal-panel"><p>Terminal</p><pre><code><span aria-hidden="true">$ </span>findwiz-cli index ./Documents
+<span aria-hidden="true">$ </span>findwiz-cli search "project brief"
+<span aria-hidden="true">$ </span>findwiz-cli --json search "report"</code></pre></div>
+      </div>
+    </section>
+
+    <section class="download-section" id="download" aria-labelledby="download-title">
+      <div class="shell">
+        <div class="download-heading"><h2 id="download-title">Download FindWiz.</h2><p>Includes the desktop app and command-line tool.</p></div>
+        <div class="download-grid">
+          <article class="download-card">
+            <h3>Windows x64</h3>
+            <p>Run the installer or extract the portable ZIP.</p>
+            <a href="https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-windows-x64-setup.exe">Windows installer <small>EXE</small></a>
+            <a href="https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-windows-x64-portable.zip">Portable download <small>ZIP</small></a>
+          </article>
+          <article class="download-card">
+            <h3>macOS</h3>
+            <p>Open the disk image for your Mac’s processor.</p>
+            <a href="https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-apple-silicon.dmg">Apple Silicon <small>DMG</small></a>
+            <a href="https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-intel.dmg">Intel Mac <small>DMG</small></a>
+          </article>
+          <article class="download-card">
+            <h3>Linux x64</h3>
+            <p>Install the Debian package or extract the archive.</p>
+            <a href="https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-linux-x64.deb">Debian package <small>DEB</small></a>
+            <a href="https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-linux-x64.tar.gz">Linux archive <small>TAR.GZ</small></a>
+          </article>
+        </div>
+        <div class="release-links"><a href="https://github.com/Linkek/FindWiz/releases/latest">Release notes</a><a href="https://github.com/Linkek/FindWiz/releases/latest/download/SHA256SUMS">SHA-256 checksums</a><a href="https://github.com/Linkek/FindWiz#install">Install scripts and setup</a></div>
+      </div>
+    </section>
+
+    <aside class="companion shell" aria-labelledby="companion-title">
+      <div><h2 id="companion-title">What’s taking up space?</h2><p>Use SpaceWiz to see where your storage goes and explore the biggest files and folders.</p></div>
+      <a href="https://linkek.github.io/SpaceWiz/">Explore SpaceWiz <span aria-hidden="true">↗</span></a>
+    </aside>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-layout">
+      <a class="brand" href="#top"><img src="assets/findwiz.svg" width="30" height="30" alt="">FindWiz</a>
+      <div><a href="https://github.com/Linkek/FindWiz">Source on GitHub</a><a href="https://github.com/Linkek/FindWiz/issues">Report an issue</a><a href="https://github.com/Linkek/FindWiz/blob/main/LICENSE">License</a></div>
+    </div>
+  </footer>
+</body>
+</html>

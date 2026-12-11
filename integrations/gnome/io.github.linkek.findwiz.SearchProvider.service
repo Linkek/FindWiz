@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=io.github.linkek.findwiz.SearchProvider
+Exec=/usr/bin/findwiz-provider

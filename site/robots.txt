@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /FindWiz/
+Sitemap: https://linkek.github.io/FindWiz/sitemap.xml

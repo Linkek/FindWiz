@@ -1,0 +1,693 @@
+//! Local filename index. Readers see a committed snapshot while another connection
+//! builds its replacement. File contents are never opened.
+
+use std::collections::HashSet;
+use std::error::Error;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use cap_fs_ext::{DirExt, MetadataExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, DirEntry, Metadata};
+use caseless::Caseless;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Statement, TransactionBehavior, params};
+use unicode_normalization::UnicodeNormalization;
+
+const APPLICATION_ID: i32 = 0x4649_4e44;
+const SCHEMA_VERSION: i32 = 1;
+const SEARCH_BATCH: i64 = 512;
+const MAX_ISSUES: usize = 32;
+const MAX_DEPTH: usize = 128;
+
+const SCHEMA: &str = "
+    CREATE TABLE roots (
+        id INTEGER PRIMARY KEY,
+        path BLOB NOT NULL UNIQUE,
+        entry_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE entries (
+        id INTEGER PRIMARY KEY,
+        root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+        path BLOB NOT NULL,
+        search_key TEXT NOT NULL,
+        kind INTEGER NOT NULL
+    );
+    CREATE INDEX entries_by_root ON entries(root_id);
+    CREATE INDEX entries_by_name ON entries(search_key);
+    CREATE UNIQUE INDEX entries_by_path ON entries(path);
+    CREATE VIRTUAL TABLE name_search USING fts5(
+        search_key, content='entries', content_rowid='id', tokenize='trigram case_sensitive 1'
+    );
+";
+
+#[derive(Debug)]
+pub enum IndexError {
+    Database(rusqlite::Error),
+    UnsupportedDatabase,
+    Root { path: PathBuf, source: io::Error },
+    UnknownRoot(PathBuf),
+    Cancelled,
+    TimedOut,
+}
+
+impl fmt::Display for IndexError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Database(error) => write!(out, "Search database: {error}"),
+            Self::UnsupportedDatabase => write!(out, "This database is not a supported FindWiz index"),
+            Self::Root { path, source } => write!(out, "Unable to index {}: {source}", path.display()),
+            Self::UnknownRoot(path) => write!(out, "No indexed folder at {}", path.display()),
+            Self::Cancelled => write!(out, "Cancelled"),
+            Self::TimedOut => write!(out, "The search exceeded its time limit"),
+        }
+    }
+}
+
+impl Error for IndexError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            Self::Root { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for IndexError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i64)]
+pub enum EntryKind {
+    File = 0,
+    Directory = 1,
+    Symlink = 2,
+    Other = 3,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchHit {
+    pub path: PathBuf,
+    pub kind: EntryKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IndexStats {
+    pub roots: usize,
+    pub entries: u64,
+}
+
+/// A successfully committed scan. Errors within roots are summarized here;
+/// if a root itself cannot be read, the previous snapshot is retained.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RebuildReport {
+    pub roots: usize,
+    pub entries: u64,
+    pub skipped: u64,
+    pub issues: Vec<String>,
+}
+
+impl RebuildReport {
+    fn issue(&mut self, path: &Path, error: impl fmt::Display) {
+        self.skipped += 1;
+        if self.issues.len() < MAX_ISSUES {
+            self.issues.push(format!("{} — {error}", path.display()));
+        }
+    }
+}
+
+pub struct Index {
+    db: Connection,
+}
+
+impl Index {
+    /// Open a local database. Use separate connections for concurrent readers.
+    pub fn open(path: &Path) -> Result<Self, IndexError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let mut db = Connection::open_with_flags(path, flags)?;
+        db.busy_timeout(Duration::from_secs(3))?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.pragma_update(None, "trusted_schema", false)?;
+        if database_version(&db)? == (0, 0) {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (application_id, version) = database_version(&tx)?;
+            if (application_id, version) == (0, 0) {
+                let occupied: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if occupied {
+                    return Err(IndexError::UnsupportedDatabase);
+                }
+                tx.execute_batch(SCHEMA)?;
+                tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            tx.commit()?;
+        }
+        if database_version(&db)? != (APPLICATION_ID, SCHEMA_VERSION) {
+            return Err(IndexError::UnsupportedDatabase);
+        }
+        let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if mode != "wal" && mode != "memory" {
+            db.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        Ok(Self { db })
+    }
+
+    /// Open an existing index without initializing or writing its schema.
+    pub fn open_read_only(path: &Path) -> Result<Self, IndexError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let db = Connection::open_with_flags(path, flags)?;
+        db.busy_timeout(Duration::from_millis(15))?;
+        db.pragma_update(None, "trusted_schema", false)?;
+        if database_version(&db)? != (APPLICATION_ID, SCHEMA_VERSION) {
+            return Err(IndexError::UnsupportedDatabase);
+        }
+        Ok(Self { db })
+    }
+
+    pub fn roots(&self) -> Result<Vec<PathBuf>, IndexError> {
+        let mut statement = self.db.prepare_cached("SELECT path FROM roots ORDER BY id")?;
+        let paths = statement.query_map([], |row| read_path(row, 0))?;
+        Ok(paths.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn stats(&self) -> Result<IndexStats, IndexError> {
+        Ok(self.db.query_row(
+            "SELECT count(*), coalesce(sum(entry_count), 0) FROM roots",
+            [],
+            |row| {
+                let roots = row.get::<_, i64>(0)?;
+                let entries = row.get::<_, i64>(1)?;
+                Ok(IndexStats {
+                    roots: usize::try_from(roots)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, roots))?,
+                    entries: u64::try_from(entries)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, entries))?,
+                })
+            },
+        )?)
+    }
+
+    /// Check exact membership of a stored native path in the current snapshot.
+    pub fn contains_path(&self, path: &Path) -> Result<bool, IndexError> {
+        Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE path=?1)")?
+            .query_row([path_bytes(path)], |row| row.get(0))?)
+    }
+
+    /// Replace all configured roots and entries in a single transaction.
+    pub fn rebuild(
+        &mut self,
+        roots: &[PathBuf],
+        cancel: &AtomicBool,
+    ) -> Result<RebuildReport, IndexError> {
+        self.rebuild_with_progress(roots, cancel, |_| {})
+    }
+
+    /// Report cumulative entry counts periodically while building a replacement.
+    pub fn rebuild_with_progress(
+        &mut self,
+        roots: &[PathBuf],
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(u64),
+    ) -> Result<RebuildReport, IndexError> {
+        check_cancel(cancel)?;
+        let (roots, configured) = normalized_roots(roots, cancel)?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("INSERT INTO name_search(name_search) VALUES('delete-all'); DELETE FROM roots;")?;
+        let mut report = RebuildReport { roots: roots.len(), ..Default::default() };
+        for root in &roots {
+            check_cancel(cancel)?;
+            tx.execute("INSERT INTO roots(path) VALUES(?1)", [path_bytes(root)])?;
+            let id = tx.last_insert_rowid();
+            let before = report.entries;
+            scan_root(&tx, id, root, &configured, cancel, &mut report, &mut progress)?;
+            let count = (report.entries - before) as i64;
+            tx.execute("UPDATE roots SET entry_count=?1 WHERE id=?2", params![count, id])?;
+        }
+        check_cancel(cancel)?;
+        tx.commit()?;
+        progress(report.entries);
+        Ok(report)
+    }
+
+    /// Replace the entries from one configured root and keep all other roots.
+    pub fn refresh_root(&mut self, root: &Path, cancel: &AtomicBool) -> Result<RebuildReport, IndexError> {
+        check_cancel(cancel)?;
+        let root = normalize_root(root)?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = tx.query_row("SELECT id FROM roots WHERE path=?1", [path_bytes(&root)], |row| row.get::<_, i64>(0))
+            .optional()?.ok_or_else(|| IndexError::UnknownRoot(root.clone()))?;
+        let paths = {
+            let mut statement = tx.prepare("SELECT path FROM roots")?;
+            statement.query_map([], |row| read_path(row, 0))?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut configured = ConfiguredRoots::default();
+        for path in paths {
+            if let Ok(id) = root_id(&path) {
+                configured.directories.insert(id);
+            }
+            configured.paths.insert(path);
+        }
+        tx.execute(
+            "INSERT INTO name_search(name_search, rowid, search_key)
+             SELECT 'delete', id, search_key FROM entries WHERE root_id=?1",
+            [id],
+        )?;
+        tx.execute("DELETE FROM entries WHERE root_id=?1", [id])?;
+        let mut report = RebuildReport { roots: 1, ..Default::default() };
+        scan_root(&tx, id, &root, &configured, cancel, &mut report, &mut |_| {})?;
+        tx.execute("UPDATE roots SET entry_count=?1 WHERE id=?2", params![report.entries as i64, id])?;
+        check_cancel(cancel)?;
+        tx.commit()?;
+        Ok(report)
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, IndexError> {
+        self.search_cancellable(query, limit, &AtomicBool::new(false))
+    }
+
+    /// Bound SQLite work as well as result decoding. Intended for search clients
+    /// that must return promptly even when a query has no matches.
+    pub fn search_with_deadline(
+        &mut self,
+        query: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Vec<SearchHit>, IndexError> {
+        if Instant::now() >= deadline {
+            return Err(IndexError::TimedOut);
+        }
+        self.db.progress_handler(2000, Some(move || Instant::now() >= deadline))?;
+        let result = self.search(query, limit);
+        self.db.progress_handler(0, None::<fn() -> bool>)?;
+        if Instant::now() >= deadline {
+            return Err(IndexError::TimedOut);
+        }
+        result
+    }
+
+    /// Literal Unicode caseless substring search. Exact names come first, then
+    /// names beginning with the query, then the remaining matches.
+    pub fn search_cancellable(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<SearchHit>, IndexError> {
+        check_cancel(cancel)?;
+        if query.is_empty() || limit == 0 || query.contains('\0') {
+            return Ok(Vec::new());
+        }
+        let needle = search_key(query);
+        let upper = prefix_end(&needle);
+        let mut hits = Vec::with_capacity(limit.min(128));
+
+        // All phases read the same snapshot, including when a rebuild commits
+        // between two statements on a separate connection.
+        let read = self.db.unchecked_transaction()?;
+        let mut prefix = read.prepare_cached(
+            "SELECT path, kind FROM entries WHERE search_key>=?1 AND search_key<?2
+             ORDER BY search_key, id LIMIT ?3",
+        )?;
+        if let Some(upper) = upper.as_deref() {
+            let mut rows = prefix.query(params![needle, upper, db_limit(limit)])?;
+            while let Some(row) = rows.next()? {
+                check_cancel(cancel)?;
+                hits.push(read_hit(row, 0)?);
+            }
+        } else {
+            let mut highest = read.prepare_cached(
+                "SELECT path, kind FROM entries WHERE search_key>=?1 ORDER BY search_key, id LIMIT ?2",
+            )?;
+            let mut rows = highest.query(params![needle, db_limit(limit)])?;
+            while let Some(row) = rows.next()? {
+                check_cancel(cancel)?;
+                hits.push(read_hit(row, 0)?);
+            }
+        }
+
+        if hits.len() < limit {
+            if needle.chars().take(3).count() == 3 {
+                let literal = format!("\"{}\"", needle.replace('"', "\"\""));
+                let mut substring = read.prepare_cached(
+                    "SELECT e.path, e.kind FROM name_search AS f CROSS JOIN entries AS e ON e.id=f.rowid
+                     WHERE f.search_key MATCH ?1 AND instr(e.search_key, ?2)>1 LIMIT ?3",
+                )?;
+                let mut rows = substring.query(params![literal, needle, db_limit(limit - hits.len())])?;
+                while let Some(row) = rows.next()? {
+                    check_cancel(cancel)?;
+                    hits.push(read_hit(row, 0)?);
+                }
+            } else {
+                search_short(&read, &needle, limit, cancel, &mut hits)?;
+            }
+        }
+
+        check_cancel(cancel)?;
+        drop(prefix);
+        read.commit()?;
+        Ok(hits)
+    }
+}
+
+fn search_short(
+    db: &Connection,
+    needle: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+    hits: &mut Vec<SearchHit>,
+) -> Result<(), IndexError> {
+    let mut batch = db.prepare_cached(
+        "SELECT id, path, kind, search_key FROM entries WHERE id>?1 ORDER BY id LIMIT ?2",
+    )?;
+    let mut after = 0;
+    while hits.len() < limit {
+        check_cancel(cancel)?;
+        let previous = after;
+        let mut rows = batch.query(params![after, SEARCH_BATCH])?;
+        while let Some(row) = rows.next()? {
+            after = row.get::<_, i64>(0)?;
+            let name = row.get_ref(3)?.as_str().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(error))
+            })?;
+            if name.find(needle).is_some_and(|offset| offset > 0) {
+                hits.push(read_hit(row, 1)?);
+                if hits.len() == limit {
+                    return Ok(());
+                }
+            }
+        }
+        if after == previous {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn db_limit(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
+fn database_version(db: &Connection) -> rusqlite::Result<(i32, i32)> {
+    db.query_row("SELECT application_id, user_version FROM pragma_application_id(), pragma_user_version()", [], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })
+}
+
+fn read_hit(row: &Row<'_>, column: usize) -> rusqlite::Result<SearchHit> {
+    let path = read_path(row, column)?;
+    let raw = row.get::<_, i64>(column + 1)?;
+    let kind = match raw {
+        0 => EntryKind::File,
+        1 => EntryKind::Directory,
+        2 => EntryKind::Symlink,
+        3 => EntryKind::Other,
+        _ => return Err(rusqlite::Error::IntegralValueOutOfRange(column + 1, raw)),
+    };
+    Ok(SearchHit { path, kind })
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), IndexError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IndexError::Cancelled);
+    }
+    Ok(())
+}
+
+fn search_key(text: &str) -> String {
+    if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
+        text.nfd().default_case_fold().nfc().collect()
+    }
+}
+
+fn prefix_end(needle: &str) -> Option<String> {
+    for (offset, ch) in needle.char_indices().rev() {
+        let upper = match ch as u32 + 1 {
+            0xd800 => char::from_u32(0xe000),
+            other => char::from_u32(other),
+        };
+        if let Some(upper) = upper {
+            let mut end = needle[..offset].to_owned();
+            end.push(upper);
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn normalize_root(path: &Path) -> Result<PathBuf, IndexError> {
+    let error = |source| IndexError::Root { path: path.to_path_buf(), source };
+    if path.as_os_str().is_empty() {
+        return Err(error(io::Error::new(io::ErrorKind::InvalidInput, "Folder path is empty")));
+    }
+    let path = std::path::absolute(path).map_err(error)?;
+    if path.components().any(|component| component == Component::ParentDir) {
+        return Err(error(io::Error::new(io::ErrorKind::InvalidInput, "Choose a folder path without parent components")));
+    }
+    Ok(path.components().collect())
+}
+
+#[derive(Default)]
+struct ConfiguredRoots {
+    paths: HashSet<PathBuf>,
+    directories: HashSet<(u64, u64)>,
+}
+
+fn normalized_roots(roots: &[PathBuf], cancel: &AtomicBool) -> Result<(Vec<PathBuf>, ConfiguredRoots), IndexError> {
+    let mut configured = ConfiguredRoots::default();
+    let mut normalized = Vec::new();
+    for root in roots {
+        check_cancel(cancel)?;
+        let root = normalize_root(root)?;
+        if configured.paths.insert(root.clone()) {
+            let id = root_id(&root)?;
+            if id.1 == 0 || configured.directories.insert(id) {
+                normalized.push(root);
+            }
+        }
+    }
+    Ok((normalized, configured))
+}
+
+fn root_id(path: &Path) -> Result<(u64, u64), IndexError> {
+    let result = open_root(path).and_then(|dir| dir.dir_metadata());
+    result.map(|metadata| directory_id(&metadata))
+        .map_err(|source| IndexError::Root { path: path.to_path_buf(), source })
+}
+
+fn open_root(path: &Path) -> io::Result<Dir> {
+    let mut components = path.components().peekable();
+    let mut anchor = PathBuf::new();
+    while let Some(Component::Prefix(_) | Component::RootDir) = components.peek() {
+        anchor.push(components.next().unwrap().as_os_str());
+    }
+    let mut dir = Dir::open_ambient_dir(anchor, ambient_authority())?;
+    for component in components {
+        dir = dir.open_dir_nofollow(component.as_os_str())?;
+        if is_reparse_point(&dir.dir_metadata()?) {
+            return Err(io::Error::other("Directory is a reparse point"));
+        }
+    }
+    Ok(dir)
+}
+
+struct Scan<'a, 'db> {
+    root_id: i64,
+    configured: &'a ConfiguredRoots,
+    cancel: &'a AtomicBool,
+    report: &'a mut RebuildReport,
+    progress: &'a mut dyn FnMut(u64),
+    entries: Statement<'db>,
+    postings: Statement<'db>,
+}
+
+fn scan_root(
+    db: &Connection,
+    root_id: i64,
+    path: &Path,
+    configured: &ConfiguredRoots,
+    cancel: &AtomicBool,
+    report: &mut RebuildReport,
+    progress: &mut dyn FnMut(u64),
+) -> Result<(), IndexError> {
+    let error = |source| IndexError::Root { path: path.to_path_buf(), source };
+    let root = open_root(path).map_err(error)?;
+    let metadata = root.dir_metadata().map_err(error)?;
+    let entries = root.entries().map_err(error)?;
+    let mut scan = Scan {
+        root_id,
+        configured,
+        cancel,
+        report,
+        progress,
+        entries: db.prepare("INSERT INTO entries(root_id, path, search_key, kind) VALUES(?1, ?2, ?3, ?4) RETURNING id")?,
+        postings: db.prepare("INSERT INTO name_search(rowid, search_key) VALUES(?1, ?2)")?,
+    };
+    scan.walk(&root, entries, &mut path.to_path_buf(), &mut vec![directory_id(&metadata)])
+}
+
+impl Scan<'_, '_> {
+    fn walk(
+        &mut self,
+        dir: &Dir,
+        entries: cap_std::fs::ReadDir,
+        path: &mut PathBuf,
+        ancestors: &mut Vec<(u64, u64)>,
+    ) -> Result<(), IndexError> {
+        for entry in entries {
+            check_cancel(self.cancel)?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.report.issue(path, error);
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            path.push(&name);
+            let result = self.visit(dir, &entry, &name, path, ancestors);
+            path.pop();
+            result?;
+        }
+        Ok(())
+    }
+
+    fn visit(
+        &mut self,
+        dir: &Dir,
+        entry: &DirEntry,
+        name: &OsStr,
+        path: &mut PathBuf,
+        ancestors: &mut Vec<(u64, u64)>,
+    ) -> Result<(), IndexError> {
+        let kind = match entry_kind(entry) {
+            Ok(kind) => kind,
+            Err(error) => {
+                self.report.issue(path, error);
+                return Ok(());
+            }
+        };
+        let key = search_key(&name.to_string_lossy());
+        let id = self.entries.query_row(params![self.root_id, path_bytes(path), key, kind as i64], |row| row.get::<_, i64>(0))?;
+        self.postings.execute(params![id, key])?;
+        self.report.entries += 1;
+        if self.report.entries.is_multiple_of(1024) {
+            (self.progress)(self.report.entries);
+        }
+
+        if kind != EntryKind::Directory || self.configured.paths.contains(path) {
+            return Ok(());
+        }
+        let open = || {
+            if ancestors.len() == MAX_DEPTH {
+                return Err(io::Error::other("Directory nesting limit reached"));
+            }
+            let child = dir.open_dir_nofollow(name)?;
+            let metadata = child.dir_metadata()?;
+            let id = directory_id(&metadata);
+            if is_reparse_point(&metadata) || (id.1 != 0 && ancestors.contains(&id)) {
+                return Err(io::Error::other("Directory is a reparse point or an ancestor alias"));
+            }
+            if id.1 != 0 && self.configured.directories.contains(&id) {
+                return Ok(None);
+            }
+            let entries = child.entries()?;
+            Ok(Some((child, id, entries)))
+        };
+        match open() {
+            Ok(Some((child, id, entries))) => {
+                ancestors.push(id);
+                let result = self.walk(&child, entries, path, ancestors);
+                ancestors.pop();
+                result
+            }
+            Ok(None) => Ok(()),
+            Err(error) => {
+                self.report.issue(path, error);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn directory_id(metadata: &Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+fn entry_kind(entry: &DirEntry) -> io::Result<EntryKind> {
+    let kind = entry.file_type()?;
+    if kind.is_symlink() || (kind.is_dir() && is_reparse_point(&entry.metadata()?)) {
+        Ok(EntryKind::Symlink)
+    } else if kind.is_dir() {
+        Ok(EntryKind::Directory)
+    } else if kind.is_file() {
+        Ok(EntryKind::File)
+    } else {
+        Ok(EntryKind::Other)
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &Metadata) -> bool {
+    use cap_std::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_: &Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes()
+}
+
+#[cfg(windows)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().flat_map(u16::to_le_bytes).collect()
+}
+
+#[cfg(unix)]
+fn read_path(row: &Row<'_>, column: usize) -> rusqlite::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(OsString::from_vec(row.get(column)?).into())
+}
+
+#[cfg(windows)]
+fn read_path(row: &Row<'_>, column: usize) -> rusqlite::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let data = row.get_ref(column)?.as_blob().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Blob, Box::new(error))
+    })?;
+    let (pairs, remainder) = data.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Blob,
+            Box::new(io::Error::new(io::ErrorKind::InvalidData, "Invalid stored path")),
+        ));
+    }
+    let wide: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+    Ok(OsString::from_wide(&wide).into())
+}

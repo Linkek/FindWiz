@@ -1069,11 +1069,15 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 name = "findwiz"
 version = "0.1.0"
 dependencies = [
+ "async-io",
+ "async-lock",
+ "blocking",
  "cap-fs-ext",
  "cap-std",
  "caseless",
  "eframe",
  "fs2",
+ "futures-lite",
  "notify",
  "rfd",
  "rusqlite",
@@ -1084,6 +1088,8 @@ dependencies = [
  "windows",
  "windows-sys 0.61.2",
  "winreg",
+ "winresource",
+ "zbus",
 ]
 
 [[package]]
@@ -3966,6 +3972,15 @@ checksum = "cb5a765337c50e9ec252c2069be9bf91c7df47afb103b642ba3a53bf8101be97"
 dependencies = [
  "cfg-if",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "version_check",
 ]
 
 [[package]]

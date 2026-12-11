@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=FindWiz
+Comment=Search for files and folders by name
+Exec=findwiz
+Icon=io.github.linkek.findwiz
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=Search;Files;Folders;
+StartupNotify=true
