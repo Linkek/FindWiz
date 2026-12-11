@@ -741,6 +741,13 @@ impl FindWiz {
                     .color(MUTED),
             );
         }
+        if self.preferences.is_some()
+            && draft.is_some()
+            && draft == self.settings.index_directory.as_deref()
+            && let Some(error) = &self.index_error
+        {
+            ui.colored_label(AMBER, error);
+        }
         action
     }
 

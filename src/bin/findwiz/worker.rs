@@ -349,12 +349,16 @@ struct ReaderKey {
 impl ReaderKey {
     fn read(directory: &Path, settings: &Settings) -> io::Result<Option<Self>> {
         let (path, storage_id) = service::checked_db_location_for(directory, settings)?;
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => cap_std::fs::File::from_std(file),
+        let parent = path.parent().expect("index path has a parent");
+        let name = path.file_name().expect("index path has a file name");
+        let metadata = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
+            .and_then(|directory| directory.symlink_metadata(name));
+        let metadata = match metadata {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => return Err(io::Error::other("Expected a regular index database file.")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let metadata = file.metadata()?;
         Ok(Some(Self {
             path,
             storage_id,
