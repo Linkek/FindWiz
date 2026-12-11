@@ -79,9 +79,12 @@ enum SettingsAction {
 
 impl FindWiz {
     pub(super) fn show(&mut self, root_ui: &mut Ui, context: &egui::Context) {
-        if self.preferences.is_none() {
-            self.keyboard(context);
-        }
+        let keyboard_action = if self.preferences.is_none() {
+            self.keyboard(context)
+                .map(|action| (self.generation, action))
+        } else {
+            None
+        };
         egui::Panel::bottom("findwiz_status")
             .frame(
                 Frame::new()
@@ -99,6 +102,12 @@ impl FindWiz {
             .show_inside(root_ui, |ui| {
                 self.header(ui);
                 self.search_field(ui);
+                if let Some((generation, action)) = keyboard_action
+                    && generation == self.generation
+                    && self.preferences.is_none()
+                {
+                    self.perform(action);
+                }
                 if let Some(error) = &self.error {
                     ui.colored_label(AMBER, error);
                 } else if let Some(notice) = &self.notice {
@@ -123,7 +132,7 @@ impl FindWiz {
                 .is_some_and(|overview| overview.stats.roots > 0)
     }
 
-    fn keyboard(&mut self, context: &egui::Context) {
+    fn keyboard(&mut self, context: &egui::Context) -> Option<ResultAction> {
         let query_id = Id::new(SEARCH_ID);
         if context.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F)) {
             context.memory_mut(|memory| memory.request_focus(query_id));
@@ -139,14 +148,14 @@ impl FindWiz {
         if context.egui_wants_keyboard_input()
             && !context.memory(|memory| memory.has_focus(query_id))
         {
-            return;
+            return None;
         }
         let len = self
             .results
             .as_ref()
             .map_or(0, |results| results.hits.len());
         if len == 0 {
-            return;
+            return None;
         }
         let previous = self.selected;
         let (down, up, reveal, open) = context.input_mut(|input| {
@@ -163,8 +172,12 @@ impl FindWiz {
             self.selected = self.selected.saturating_sub(1);
         }
         self.scroll_to_selected |= previous != self.selected;
-        if reveal || open {
-            self.open_item(self.selected, reveal);
+        if reveal {
+            Some(ResultAction::Reveal(self.selected))
+        } else if open {
+            Some(ResultAction::Open(self.selected))
+        } else {
+            None
         }
     }
 
@@ -262,12 +275,15 @@ impl FindWiz {
                 if ui
                     .add_enabled(
                         !self.suggested.is_empty() && self.rebuild.is_none(),
-                        primary("Index personal folders"),
+                        primary("Review personal folders"),
                     )
                     .on_hover_text(self.suggested.iter().map(|root| root.display().to_string()).collect::<Vec<_>>().join("\n"))
                     .clicked()
                 {
-                    self.start_rebuild(Some(self.suggested.clone()));
+                    self.open_preferences();
+                    if let Some(preferences) = &mut self.preferences {
+                        preferences.roots.clone_from(&self.suggested);
+                    }
                 }
                 if ui
                     .add_enabled(self.directory.is_some() && self.rebuild.is_none(), egui::Button::new("Choose a folder"))
@@ -339,7 +355,7 @@ impl FindWiz {
                     if self.scroll_to_selected && self.selected == index {
                         row.scroll_to_me(Some(Align::Center));
                     }
-                    if row.clicked() {
+                    if row.clicked() || row.secondary_clicked() {
                         self.selected = index;
                     }
                     if row.double_clicked() {
@@ -362,10 +378,15 @@ impl FindWiz {
                 }
                 self.scroll_to_selected = false;
             });
+        if let Some(action) = action {
+            self.perform(action);
+        }
+    }
+
+    fn perform(&mut self, action: ResultAction) {
         match action {
-            Some(ResultAction::Open(index)) => self.open_item(index, false),
-            Some(ResultAction::Reveal(index)) => self.open_item(index, true),
-            None => {}
+            ResultAction::Open(index) => self.open_item(index, false),
+            ResultAction::Reveal(index) => self.open_item(index, true),
         }
     }
 

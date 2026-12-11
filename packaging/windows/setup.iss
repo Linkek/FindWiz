@@ -55,6 +55,9 @@ const
   EnvKey = 'Environment';
   InstallKey = 'Software\FindWiz\Installer';
   PathEntryName = 'OwnedPathEntry';
+  PathAbsentName = 'OriginalPathAbsent';
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  AppIdentity = 'io.github.linkek.findwiz';
 
 function PopPathEntry(var Entries: String): String;
 var
@@ -73,17 +76,19 @@ end;
 function ComparablePath(Entry: String): String;
 begin
   Entry := Trim(Entry);
-  if (Length(Entry) >= 2) and (Entry[1] = '"') and
-    (Entry[Length(Entry)] = '"') then
-    Entry := Copy(Entry, 2, Length(Entry) - 2);
+  if Length(Entry) >= 2 then
+    if (Entry[1] = '"') and (Entry[Length(Entry)] = '"') then
+      Entry := Copy(Entry, 2, Length(Entry) - 2);
   Result := RemoveBackslashUnlessRoot(Entry);
 end;
 
 procedure AddToUserPath;
 var
   AppDir, UserPath, Remaining, Entry: String;
+  OriginalPathAbsent: Boolean;
 begin
   AppDir := ExpandConstant('{app}');
+  OriginalPathAbsent := not RegValueExists(HKCU, EnvKey, 'Path');
   if not RegQueryStringValue(HKCU, EnvKey, 'Path', UserPath) then
     UserPath := '';
   Remaining := UserPath;
@@ -95,43 +100,50 @@ begin
 
   if UserPath <> '' then
     UserPath := UserPath + ';';
+  if OriginalPathAbsent and
+    not RegWriteDWordValue(HKCU, InstallKey, PathAbsentName, 1) then
+    RaiseException('Could not record that the original user PATH was absent.');
   if not RegWriteStringValue(HKCU, InstallKey, PathEntryName, AppDir) then
     RaiseException('Could not record the FindWiz user PATH entry.');
   if not RegWriteExpandStringValue(HKCU, EnvKey, 'Path', UserPath + AppDir) then begin
     RegDeleteValue(HKCU, InstallKey, PathEntryName);
+    RegDeleteValue(HKCU, InstallKey, PathAbsentName);
     RaiseException('Could not add FindWiz to the user PATH.');
   end;
 end;
 
 procedure RemoveFromUserPath;
 var
-  AppDir, UserPath, Token: String;
-  StartIndex, EndIndex, EntryLength: Integer;
+  AppDir, UserPath: String;
+  EntryStart, EntryLength: Integer;
 begin
   if not RegQueryStringValue(HKCU, InstallKey, PathEntryName, AppDir) then
     Exit;
   if RegQueryStringValue(HKCU, EnvKey, 'Path', UserPath) then begin
-    StartIndex := 1;
-    while StartIndex <= Length(UserPath) do begin
-      EndIndex := StartIndex;
-      while (EndIndex <= Length(UserPath)) and (UserPath[EndIndex] <> ';') do
-        EndIndex := EndIndex + 1;
-      EntryLength := EndIndex - StartIndex;
-      Token := Copy(UserPath, StartIndex, EntryLength);
-      if CompareText(Token, AppDir) = 0 then begin
-        if StartIndex > 1 then
-          Delete(UserPath, StartIndex - 1, EntryLength + 1)
-        else
-          Delete(UserPath, StartIndex, EntryLength + 1);
-        if not RegWriteExpandStringValue(HKCU, EnvKey, 'Path', UserPath) then
-          RaiseException('Could not remove FindWiz from the user PATH.');
-        Break;
-      end;
-      StartIndex := EndIndex + 1;
+    EntryStart := Pos(';' + LowerCase(AppDir) + ';', ';' + LowerCase(UserPath) + ';');
+    EntryLength := Length(AppDir);
+    if EntryStart > 0 then begin
+      if EntryStart > 1 then
+        Delete(UserPath, EntryStart - 1, EntryLength + 1)
+      else
+        Delete(UserPath, EntryStart, EntryLength + 1);
+      if (UserPath = '') and RegValueExists(HKCU, InstallKey, PathAbsentName) then begin
+        if not RegDeleteValue(HKCU, EnvKey, 'Path') then
+          RaiseException('Could not restore the original user environment.');
+      end else if not RegWriteExpandStringValue(HKCU, EnvKey, 'Path', UserPath) then
+        RaiseException('Could not remove FindWiz from the user PATH.');
     end;
   end;
   RegDeleteValue(HKCU, InstallKey, PathEntryName);
+  RegDeleteValue(HKCU, InstallKey, PathAbsentName);
   RegDeleteKeyIfEmpty(HKCU, InstallKey);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if Pos(';', ExpandConstant('{app}')) > 0 then
+    Result := 'Install FindWiz in a folder whose path does not contain a semicolon.';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -141,7 +153,13 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  StartupCommand: String;
 begin
-  if CurUninstallStep = usUninstall then
+  if CurUninstallStep = usUninstall then begin
     RemoveFromUserPath;
+    if RegQueryStringValue(HKCU, RunKey, AppIdentity, StartupCommand) then
+      if CompareText(StartupCommand, '"' + ExpandConstant('{app}\findwiz.exe') + '" --background') = 0 then
+        RegDeleteValue(HKCU, RunKey, AppIdentity);
+  end;
 end;

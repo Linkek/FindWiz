@@ -10,4 +10,3 @@ fn main() {
             .expect("compile the FindWiz Windows icon resource");
     }
 }
-

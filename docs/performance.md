@@ -9,7 +9,7 @@ cargo build --locked --release --no-default-features --bin findwiz-cli
 python3 scripts/search-acceptance.py --cli target/release/findwiz-cli --files 100000 --repeats 7
 ```
 
-Use `--fixture-parent` to select an existing directory on the filesystem you want to measure. The script generates empty files in a temporary directory, keeps its FindWiz state in that directory, and removes the directory after the run. `--check-only` runs the differential correctness checks without requiring ripgrep.
+Use `--fixture-parent` to select an existing directory on the filesystem you want to measure. The script generates empty files in a temporary directory, keeps its FindWiz state in that directory, and removes the directory after the run. `--check-only` runs the differential correctness checks without requiring ripgrep. Add `--check-background` to verify local filesystem notifications and the single-instance lock.
 
 ## What the comparison measures
 

@@ -261,3 +261,21 @@ fn search(
     hits.truncate(RESULT_LIMIT);
     Ok(SearchResult { hits, limited })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_first_run_search_leaves_the_unconfigured_state_directory_absent() {
+        let fixture = tempfile::tempdir().unwrap();
+        let directory = fixture.path().join("unconfigured");
+        let mut index = None;
+        let stats = overview(&mut index, &directory).unwrap();
+        assert_eq!(stats.stats, IndexStats::default());
+        assert!(stats.roots.is_empty());
+        let results = search(&mut index, &directory, "name", &AtomicBool::new(false)).unwrap();
+        assert!(results.hits.is_empty());
+        assert!(!directory.exists());
+    }
+}

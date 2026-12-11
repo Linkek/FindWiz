@@ -1,0 +1,414 @@
+use super::*;
+use std::fs;
+
+fn fixture() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    (temp, base)
+}
+
+fn file(path: impl AsRef<Path>) {
+    fs::write(path, b"sample").unwrap();
+}
+
+#[test]
+fn durable_literal_unicode_search_and_ranking() {
+    let (_temp, base) = fixture();
+    let root = base.join("files");
+    fs::create_dir(&root).unwrap();
+    for name in [
+        "xreport.txt",
+        "Report.v2.txt",
+        "Report",
+        "Café.ts",
+        "Straße [daily].md",
+        "x+todo!mail.txt",
+    ] {
+        file(root.join(name));
+    }
+    fs::create_dir(root.join("old report backup")).unwrap();
+    let db = base.join("index.sqlite");
+    let cancel = AtomicBool::new(false);
+    let mut index = Index::open(&db).unwrap();
+    assert_eq!(
+        index
+            .rebuild(std::slice::from_ref(&root), &cancel)
+            .unwrap()
+            .entries,
+        7
+    );
+    drop(index);
+
+    let index = Index::open_read_only(&db).unwrap();
+    assert_eq!(index.roots().unwrap(), vec![root.clone()]);
+    assert_eq!(
+        index.stats().unwrap(),
+        IndexStats {
+            roots: 1,
+            entries: 7
+        }
+    );
+    let reports = index.search("REPORT", 3).unwrap();
+    assert_eq!(reports[0].path, root.join("Report"));
+    assert_eq!(reports[1].path, root.join("Report.v2.txt"));
+    assert!(matches!(
+        reports[2].kind,
+        EntryKind::Directory | EntryKind::File
+    ));
+    assert_eq!(
+        index.search("fe\u{301}.T", 10).unwrap()[0].path,
+        root.join("Café.ts")
+    );
+    assert!(index.search("cafe", 10).unwrap().is_empty());
+    assert_eq!(
+        index.search("RASSE [", 10).unwrap()[0].path,
+        root.join("Straße [daily].md")
+    );
+    assert_eq!(
+        index.search("+to", 10).unwrap()[0].path,
+        root.join("x+todo!mail.txt")
+    );
+    assert_eq!(
+        index.search("!", 10).unwrap()[0].path,
+        root.join("x+todo!mail.txt")
+    );
+    assert!(index.search("\" OR filename", 10).unwrap().is_empty());
+    assert!(index.search("files", 10).unwrap().is_empty());
+    assert!(index.search("", 10).unwrap().is_empty());
+    assert!(index.search("report", 0).unwrap().is_empty());
+    assert!(index.contains_path(&root.join("Report")).unwrap());
+    assert!(!index.contains_path(&root.join("report")).unwrap());
+}
+
+#[test]
+fn nested_roots_index_each_path_once_and_refresh_without_other_roots() {
+    let (_temp, base) = fixture();
+    let outer = base.join("outside");
+    let nested = outer.join("selected");
+    fs::create_dir_all(&nested).unwrap();
+    file(outer.join("outside-report.txt"));
+    file(nested.join("inside-report.txt"));
+    let mut index = Index::open(&base.join("index.sqlite")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let report = index
+        .rebuild(&[nested.clone(), outer.clone(), nested.clone()], &cancel)
+        .unwrap();
+    assert_eq!(report.roots, 2);
+    assert_eq!(report.entries, 3);
+    assert_eq!(index.search("report", 10).unwrap().len(), 2);
+
+    fs::rename(
+        nested.join("inside-report.txt"),
+        nested.join("new-notes.txt"),
+    )
+    .unwrap();
+    assert_eq!(index.refresh_root(&nested, &cancel).unwrap().entries, 1);
+    assert_eq!(
+        index.search("report", 10).unwrap()[0].path,
+        outer.join("outside-report.txt")
+    );
+    assert_eq!(
+        index.search("notes", 10).unwrap()[0].path,
+        nested.join("new-notes.txt")
+    );
+    assert_eq!(
+        index.stats().unwrap(),
+        IndexStats {
+            roots: 2,
+            entries: 3
+        }
+    );
+}
+
+#[test]
+fn failed_or_cancelled_replacement_preserves_visible_index() {
+    let (_temp, base) = fixture();
+    let old = base.join("old");
+    let new = base.join("new");
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&new).unwrap();
+    file(old.join("original.bin"));
+    for i in 0..1030 {
+        file(new.join(format!("replacement-{i:04}.bin")));
+    }
+    let db = base.join("index.sqlite");
+    let mut writer = Index::open(&db).unwrap();
+    let cancel = AtomicBool::new(false);
+    writer.rebuild(std::slice::from_ref(&old), &cancel).unwrap();
+    let reader = Index::open_read_only(&db).unwrap();
+    let missing = writer.rebuild(&[base.join("missing")], &cancel);
+    assert!(matches!(missing, Err(IndexError::Root { .. })));
+    let result = writer.rebuild_with_progress(std::slice::from_ref(&new), &cancel, |entries| {
+        assert_eq!(entries, 1024);
+        assert_eq!(reader.stats().unwrap().entries, 1);
+        assert_eq!(reader.search("original", 10).unwrap().len(), 1);
+        assert!(reader.search("replacement-", 10).unwrap().is_empty());
+        cancel.store(true, Ordering::Relaxed);
+    });
+    assert!(matches!(result, Err(IndexError::Cancelled)));
+    assert_eq!(reader.roots().unwrap(), vec![old]);
+    assert_eq!(reader.stats().unwrap().entries, 1);
+    assert!(reader.search("replacement-", 10).unwrap().is_empty());
+
+    cancel.store(false, Ordering::Relaxed);
+    writer.rebuild(&[new], &cancel).unwrap();
+    assert_eq!(reader.stats().unwrap().entries, 1030);
+    assert_eq!(reader.search("replacement", 10).unwrap().len(), 10);
+    assert!(reader.search("original", 10).unwrap().is_empty());
+}
+
+#[test]
+fn apply_file_creates_edits_deletes_and_a_pair_of_rename_endpoints() {
+    let (_temp, base) = fixture();
+    let root = base.join("scan");
+    let state = root.join("service-data");
+    fs::create_dir_all(&state).unwrap();
+    let old = root.join("old-report.txt");
+    let renamed = root.join("new-paper.txt");
+    let extra = root.join("another-file.txt");
+    file(&old);
+    let mut index = Index::open(&state.join("index.sqlite")).unwrap();
+    index.exclude_directory(&state).unwrap();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        index
+            .rebuild(std::slice::from_ref(&root), &cancel)
+            .unwrap()
+            .entries,
+        1
+    );
+    assert!(index.search("sqlite", 10).unwrap().is_empty());
+
+    fs::write(&old, b"different contents").unwrap();
+    assert_eq!(
+        index
+            .apply_file_changes(std::slice::from_ref(&old), &cancel)
+            .unwrap(),
+        FileChanges::Applied { changed: 0 }
+    );
+    fs::rename(&old, &renamed).unwrap();
+    assert_eq!(
+        index
+            .apply_file_changes(&[old.clone(), renamed.clone(), old.clone()], &cancel)
+            .unwrap(),
+        FileChanges::Applied { changed: 2 }
+    );
+    assert!(index.search("report", 10).unwrap().is_empty());
+    assert_eq!(index.search("paper", 10).unwrap()[0].path, renamed);
+
+    file(&extra);
+    fs::create_dir(root.join("new-dir")).unwrap();
+    assert_eq!(
+        index
+            .apply_file_changes(&[extra.clone(), root.join("new-dir")], &cancel)
+            .unwrap(),
+        FileChanges::RebuildRequired
+    );
+    assert!(index.search("another", 10).unwrap().is_empty());
+    assert_eq!(
+        index
+            .apply_file_changes(std::slice::from_ref(&extra), &cancel)
+            .unwrap(),
+        FileChanges::Applied { changed: 1 }
+    );
+    assert_eq!(index.stats().unwrap().entries, 2);
+    fs::remove_file(extra.clone()).unwrap();
+    assert_eq!(
+        index.apply_file_changes(&[extra], &cancel).unwrap(),
+        FileChanges::Applied { changed: 1 }
+    );
+    assert_eq!(index.stats().unwrap().entries, 1);
+}
+
+#[test]
+fn read_only_open_does_not_create_and_deadline_is_enforced() {
+    let (_temp, base) = fixture();
+    let db = base.join("index.sqlite");
+    assert!(Index::open_read_only(&db).is_err());
+    assert!(!db.exists());
+    drop(Index::open(&db).unwrap());
+    let mut index = Index::open_read_only(&db).unwrap();
+    assert!(matches!(
+        index.search_with_deadline("file", 10, Instant::now()),
+        Err(IndexError::TimedOut)
+    ));
+    assert!(
+        index
+            .search_with_deadline("file", 10, Instant::now() + Duration::from_secs(1))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_links_are_not_followed_and_native_paths_are_lossless() {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+
+    let (_temp, base) = fixture();
+    let root = base.join("scan");
+    let outside = base.join("other");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    file(outside.join("out-of-scope.txt"));
+    let native = root.join(OsString::from_vec(b"invalid-\xfe-name.txt".to_vec()));
+    file(&native);
+    symlink(&outside, root.join("escape-dir")).unwrap();
+    symlink(&root, root.join("loop-dir")).unwrap();
+    let mut index = Index::open(&base.join("index.sqlite")).unwrap();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        index
+            .rebuild(std::slice::from_ref(&root), &cancel)
+            .unwrap()
+            .entries,
+        3
+    );
+    assert_eq!(index.search("invalid-�", 10).unwrap()[0].path, native);
+    assert_eq!(
+        index.search("escape", 10).unwrap()[0].kind,
+        EntryKind::Symlink
+    );
+    assert!(index.search("out-of-scope", 10).unwrap().is_empty());
+    assert!(matches!(
+        index.rebuild(&[root.join("escape-dir")], &cancel),
+        Err(IndexError::Root { .. })
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_root_alias_is_deduplicated_and_case_change_reconciles() {
+    let (_temp, base) = fixture();
+    let root = base.join("ScanFolder");
+    let alias = base.join("scanfolder");
+    fs::create_dir(&root).unwrap();
+    let upper = root.join("Exact-Name.txt");
+    file(&upper);
+    if !alias.is_dir() {
+        // A Windows directory can opt into case-sensitive names.
+        return;
+    }
+    let mut index = Index::open(&base.join("index.sqlite")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let report = index.rebuild(&[root.clone(), alias], &cancel).unwrap();
+    assert_eq!(report.roots, 1);
+    let lower = root.join("exact-name.txt");
+    fs::rename(&upper, &lower).unwrap();
+    assert_eq!(
+        index
+            .apply_file_changes(&[upper, lower.clone()], &cancel)
+            .unwrap(),
+        FileChanges::RebuildRequired
+    );
+    index.refresh_root(&root, &cancel).unwrap();
+    assert_eq!(index.search("exact-name.txt", 10).unwrap()[0].path, lower);
+}
+
+#[test]
+#[ignore = "synthetic release-profile index benchmark"]
+fn benchmark_persistent_search_and_file_deltas() {
+    let temp = std::env::var_os("FINDWIZ_BENCH_DIR")
+        .map_or_else(tempfile::tempdir, |dir| {
+            tempfile::tempdir_in(PathBuf::from(dir))
+        })
+        .unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let db = base.join("index.sqlite");
+    let root = base.join("files");
+    fs::create_dir(&root).unwrap();
+    let n: usize = std::env::var("FINDWIZ_BENCH_ENTRIES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(100_000);
+
+    let mut index = Index::open(&db).unwrap();
+    let start = Instant::now();
+    let tx = index.db.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO roots(path, entry_count) VALUES(?1, ?2)",
+        params![path_bytes(&root), n as i64 + 1],
+    )
+    .unwrap();
+    let id = tx.last_insert_rowid();
+    {
+        let mut writer = EntryWriter::new(&tx).unwrap();
+        for i in 0..n {
+            let key = format!("storage-file-{i:09}-documents.txt");
+            writer
+                .insert(id, &root.join(&key), &key, EntryKind::File)
+                .unwrap();
+        }
+        let unique = "2010-spidermoon-αß.pdf";
+        writer
+            .insert(id, &root.join(unique), &search_key(unique), EntryKind::File)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(index);
+    println!(
+        "{n} synthetic entries built and checkpointed in {:.2?}, index {} bytes",
+        start.elapsed(),
+        fs::metadata(&db).unwrap().len()
+    );
+    let reopen = Instant::now();
+    let mut index = Index::open(&db).unwrap();
+    println!(
+        "warm filesystem, fresh SQLite connection opened in {:.2?}",
+        reopen.elapsed()
+    );
+    for (query, expected) in [
+        ("spidermoon-α", 1),
+        ("storage-file-", 80),
+        ("TORAGE", 80),
+        ("¤", 0),
+    ] {
+        let mut samples = Vec::new();
+        for _ in 0..15 {
+            let now = Instant::now();
+            assert_eq!(index.search(query, 80).unwrap().len(), expected);
+            samples.push(now.elapsed());
+        }
+        samples.sort_unstable();
+        println!(
+            "{query:?}: median {:.2?}, max {:.2?}",
+            samples[7], samples[14]
+        );
+    }
+
+    let cancel = AtomicBool::new(false);
+    let old = root.join("delta-created.txt");
+    let new = root.join("renamed-delta.txt");
+    let mut samples = Vec::new();
+    for _ in 0..15 {
+        file(&old);
+        assert_eq!(
+            index
+                .apply_file_changes(std::slice::from_ref(&old), &cancel)
+                .unwrap(),
+            FileChanges::Applied { changed: 1 }
+        );
+        fs::rename(&old, &new).unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            index
+                .apply_file_changes(&[old.clone(), new.clone()], &cancel)
+                .unwrap(),
+            FileChanges::Applied { changed: 2 }
+        );
+        samples.push(now.elapsed());
+        fs::remove_file(&new).unwrap();
+        assert_eq!(
+            index
+                .apply_file_changes(std::slice::from_ref(&new), &cancel)
+                .unwrap(),
+            FileChanges::Applied { changed: 1 }
+        );
+    }
+    samples.sort_unstable();
+    println!(
+        "two-path rename delta: median {:.2?}, max {:.2?}",
+        samples[7], samples[14]
+    );
+}

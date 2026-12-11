@@ -9,8 +9,9 @@ import random
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
-from time import perf_counter
+from time import perf_counter, sleep
 import unicodedata
 
 
@@ -150,6 +151,73 @@ def check_fixture(cli, workspace):
                        "root replacement", "root alias deduplication and overlapping roots"]}
 
 
+def wait_for(predicate, description, timeout=15):
+    started = perf_counter()
+    while perf_counter() - started < timeout:
+        if predicate():
+            return round((perf_counter() - started) * 1_000, 3)
+        sleep(0.25)
+    raise AssertionError(f"Timed out waiting for {description}")
+
+
+def check_background(cli, workspace):
+    root = workspace / "watched"
+    state_dir = root / "private-state"
+    root.mkdir()
+    original = root / "marker-before-rename.txt"
+    renamed = root / "marker-after-rename.txt"
+    extra = root / "marker-created.txt"
+    original.touch()
+    build = findwiz(cli, state_dir, "index", root)
+    if build["entries"] != 1 or build["skipped"] != 0:
+        raise AssertionError(f"Index should contain just the marker file: {build}")
+    check_hits(actual_hits(search(cli, state_dir, "index.sqlite3")), set(), "state exclusion")
+
+    arguments = [cli, "--state-dir", state_dir, "background"]
+    with tempfile.TemporaryFile() as logs:
+        with subprocess.Popen(arguments, stdout=subprocess.DEVNULL, stderr=logs) as worker:
+            try:
+                # The initial refresh proves the watcher was installed before any changes below.
+                initial = root / "marker-before-worker.txt"
+                initial.touch()
+                wait_for(lambda: bool(search(cli, state_dir, initial.name)), "initial refresh")
+                if not findwiz(cli, state_dir, "status")["background_running"]:
+                    raise AssertionError("CLI did not report the active background service")
+                subprocess.run(arguments, check=True, timeout=4, capture_output=True)
+                original.rename(renamed)
+                extra.touch()
+                initial.unlink()
+                expected = {(path_key(path), "file") for path in (renamed, extra)}
+                refreshed_ms = wait_for(
+                    lambda: set(actual_hits(search(cli, state_dir, "marker-"))) == expected,
+                    "watch-driven create, rename and deletion")
+                check_hits(actual_hits(search(cli, state_dir, "marker-")), expected, "watched changes")
+                check_hits(actual_hits(search(cli, state_dir, "private-state")), set(),
+                           "state exclusion after watched changes")
+                database = state_dir / "index.sqlite3"
+                sleep(1)
+                written = database.stat().st_mtime_ns
+                sleep(6)
+                if database.stat().st_mtime_ns != written:
+                    raise AssertionError("The background process refreshed its own unchanged state")
+                if worker.poll() is not None:
+                    raise AssertionError(f"Background process stopped with code {worker.returncode}")
+            except Exception:
+                logs.seek(0)
+                recorded = os.fsdecode(logs.read()).strip()
+                if recorded:
+                    print(recorded, file=sys.stderr)
+                raise
+            finally:
+                if worker.poll() is None:
+                    worker.terminate()
+                    worker.wait(timeout=10)
+    if findwiz(cli, state_dir, "status")["background_running"]:
+        raise AssertionError("CLI did not release its background lock when the process stopped")
+    return {"watch_refresh_ms": refreshed_ms, "checks": ["isolated background process",
+            "single instance", "create, rename and deletion", "state exclusion", "idle stability"]}
+
+
 def rg_search(rg, data_dir, query):
     # Benchmark queries contain only ASCII letters and hyphens, with no glob metacharacters.
     result = subprocess.run([rg, "--no-config", "--files", "--hidden", "--no-ignore", "--null",
@@ -242,6 +310,7 @@ def main():
     parser.add_argument("--files", type=int, default=100_000, help="Number of benchmark files")
     parser.add_argument("--repeats", type=int, default=7, help="Warm samples per tool and query")
     parser.add_argument("--rg", default="rg", help="Ripgrep command or path")
+    parser.add_argument("--check-background", action="store_true", help="Also exercise the file watcher")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check-only", action="store_true")
     modes.add_argument("--benchmark-only", action="store_true")
@@ -261,6 +330,8 @@ def main():
             raise RuntimeError(f"Temporary directory escaped fixture parent: {workspace}")
         if not args.benchmark_only:
             report["correctness"] = check_fixture(cli, workspace)
+        if args.check_background:
+            report["background"] = check_background(cli, workspace)
         if not args.check_only:
             report["benchmark"] = benchmark(cli, rg, workspace, args.files, args.repeats)
     print(json.dumps(report, indent=2))

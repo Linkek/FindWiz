@@ -24,8 +24,10 @@ pub use startup::{login_state, set_login_startup};
 
 pub type ServiceError = Box<dyn Error + Send + Sync>;
 
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
-const WATCH_DELAY: Duration = Duration::from_secs(2);
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const UNWATCHED_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const RECENT_REBUILD: Duration = Duration::from_secs(5 * 60);
+const WATCH_DELAY: Duration = Duration::from_millis(300);
 const SETTINGS_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const MAX_PENDING_PATHS: usize = 4_096;
@@ -206,7 +208,32 @@ pub fn refresh_once(
     let _lock = lock_writer(dir)?;
     let mut index = Index::open(&db_path(dir))?;
     index.exclude_directory(dir)?;
-    Ok(index.rebuild(roots, cancel)?)
+    let report = index.rebuild(roots, cancel)?;
+    let marker = Settings {
+        roots: roots.to_vec(),
+    };
+    if let Err(error) = serde_json::to_vec(&marker)
+        .map_err(io::Error::other)
+        .and_then(|bytes| write_atomic(&dir.join("last-rebuild.json"), &bytes))
+    {
+        eprintln!("FindWiz could not record the last rebuild time: {error}");
+    }
+    Ok(report)
+}
+
+fn recently_rebuilt(dir: &Path, settings: &Settings) -> bool {
+    let marker = dir.join("last-rebuild.json");
+    let recent = fs::metadata(&marker)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < RECENT_REBUILD);
+    recent
+        && db_path(dir).is_file()
+        && fs::read(marker)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Settings>(&data).ok())
+            .is_some_and(|rebuilt| &rebuilt == settings)
 }
 
 fn lock_writer(dir: &Path) -> io::Result<File> {
@@ -301,9 +328,9 @@ fn start_watcher(
     state: &Path,
     pending: &Arc<Mutex<Pending>>,
     changed: &mpsc::SyncSender<()>,
-) -> Option<notify::RecommendedWatcher> {
+) -> (Option<notify::RecommendedWatcher>, Vec<PathBuf>) {
     if roots.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
     let mut states = vec![watch_key(state)];
     if let Ok(physical) = fs::canonicalize(state) {
@@ -327,15 +354,26 @@ fn start_watcher(
         Ok(watcher) => watcher,
         Err(error) => {
             eprintln!("FindWiz is using periodic refresh because watching failed: {error}");
-            return None;
+            return (None, roots.to_vec());
         }
     };
-    for root in roots {
-        if let Err(error) = watcher.watch(root, RecursiveMode::Recursive) {
-            eprintln!("FindWiz could not watch {}: {error}", root.display());
-        }
-    }
-    Some(watcher)
+    let unwatched = watch_roots(&mut watcher, roots);
+    (Some(watcher), unwatched)
+}
+
+fn watch_roots(watcher: &mut notify::RecommendedWatcher, roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|root| {
+            watcher
+                .watch(root, RecursiveMode::Recursive)
+                .err()
+                .map(|error| {
+                    eprintln!("FindWiz could not watch {}: {error}", root.display());
+                    root.clone()
+                })
+        })
+        .collect()
 }
 
 pub fn run_background(dir: &Path, cancel: &AtomicBool) -> Result<(), ServiceError> {
@@ -359,6 +397,28 @@ fn apply_changes(dir: &Path, changes: Pending, cancel: &AtomicBool) -> Result<()
     Ok(())
 }
 
+fn refresh_unwatched(
+    dir: &Path,
+    roots: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Result<(), ServiceError> {
+    let _lock = lock_writer(dir)?;
+    let mut index = Index::open(&db_path(dir))?;
+    index.exclude_directory(dir)?;
+    for root in roots {
+        if let Err(error) = index.refresh_root(root, cancel) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            eprintln!(
+                "Could not refresh unwatched root {}: {error}",
+                root.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<(), ServiceError> {
     prepare_state_dir(dir)?;
     let Some(_instance) = lock(dir, "background.lock")? else {
@@ -368,13 +428,16 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
     let pending = Arc::new(Mutex::new(Pending::default()));
     let mut configured = None;
     let mut watcher = None;
+    let mut unwatched = Vec::new();
     let mut next_read = Instant::now();
     let mut next_periodic = Instant::now();
+    let mut next_unwatched = Instant::now() + UNWATCHED_INTERVAL;
     let mut next_update = None;
     let mut settings_error = None;
 
     while !cancel.load(Ordering::Relaxed) {
         let now = Instant::now();
+        let mut roots_changed = false;
         if now >= next_read {
             next_read = now + SETTINGS_INTERVAL;
             if login && !login_state()? {
@@ -384,8 +447,18 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
                 Ok(settings) => {
                     settings_error = None;
                     if configured.as_ref() != Some(&settings) {
+                        roots_changed = true;
+                        drop(watcher.take());
+                        (watcher, unwatched) =
+                            start_watcher(&settings.roots, dir, &pending, &sender);
+                        next_unwatched = now + UNWATCHED_INTERVAL;
+                        next_periodic = if configured.is_none() && recently_rebuilt(dir, &settings)
+                        {
+                            now + RECONCILE_INTERVAL
+                        } else {
+                            now
+                        };
                         configured = Some(settings);
-                        next_periodic = now;
                     }
                 }
                 Err(error) => {
@@ -408,12 +481,16 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
                 drop(watcher.take());
                 next_periodic = now + RECONCILE_INTERVAL;
             } else {
-                let periodic = now >= next_periodic;
-                let result = if periodic || changes.all {
+                let reconcile = now >= next_periodic || changes.all;
+                let result = if reconcile {
                     // Retry roots that were unavailable or replaced before
                     // reconciling. Watches are active before the scan begins.
-                    drop(watcher.take());
-                    watcher = start_watcher(&settings.roots, dir, &pending, &sender);
+                    if !roots_changed {
+                        drop(watcher.take());
+                        (watcher, unwatched) =
+                            start_watcher(&settings.roots, dir, &pending, &sender);
+                    }
+                    next_unwatched = now + UNWATCHED_INTERVAL;
                     refresh_once(dir, &settings.roots, cancel).map(|_| ())
                 } else if changes.paths.is_empty() {
                     Ok(())
@@ -421,9 +498,7 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
                     apply_changes(dir, changes, cancel)
                 };
                 match result {
-                    Ok(()) if periodic || changes.all => {
-                        next_periodic = Instant::now() + RECONCILE_INTERVAL
-                    }
+                    Ok(()) if reconcile => next_periodic = Instant::now() + RECONCILE_INTERVAL,
                     Ok(()) => (),
                     Err(_) if cancel.load(Ordering::Relaxed) => break,
                     Err(error) => {
@@ -436,7 +511,33 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
                 }
             }
         }
-        match events.recv_timeout(Duration::from_millis(250)) {
+        if settings_error.is_none()
+            && let Some(settings) = &configured
+            && !unwatched.is_empty()
+            && now >= next_unwatched
+        {
+            let previous = std::mem::take(&mut unwatched);
+            if let Some(watcher) = &mut watcher {
+                unwatched = watch_roots(watcher, &previous);
+            } else {
+                (watcher, unwatched) = start_watcher(&settings.roots, dir, &pending, &sender);
+            }
+            let result = refresh_unwatched(dir, &previous, cancel);
+            next_unwatched = Instant::now() + UNWATCHED_INTERVAL;
+            if let Err(error) = result {
+                eprintln!("FindWiz could not refresh unwatched roots: {error}");
+                next_periodic = next_periodic.min(Instant::now() + RETRY_DELAY);
+            }
+        }
+        let timeout = Duration::from_millis(250);
+        let timeout = if settings_error.is_none()
+            && let Some(update) = next_update
+        {
+            timeout.min(update.saturating_duration_since(Instant::now()))
+        } else {
+            timeout
+        };
+        match events.recv_timeout(timeout) {
             Ok(()) => {
                 next_update.get_or_insert_with(|| Instant::now() + WATCH_DELAY);
             }
