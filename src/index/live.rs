@@ -43,7 +43,7 @@ impl Index {
     ) -> Result<RebuildReport, IndexError> {
         check_cancel(cancel)?;
         let (roots, mut configured) = normalized_roots(roots, cancel)?;
-        configured.ignore(self.excluded.as_ref());
+        configured.ignore(&self.excluded);
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -63,6 +63,7 @@ impl Index {
             complete_scan(&tx)?;
             check_cancel(cancel)?;
             tx.commit()?;
+            self.reclaim_wal();
             finish_progress(&mut progress, &report, directories);
             return Ok(report);
         }
@@ -159,6 +160,7 @@ impl Index {
         complete_scan(&tx)?;
         check_cancel(cancel)?;
         tx.commit()?;
+        self.reclaim_wal();
         finish_progress(progress, &report, directories);
         Ok(report)
     }

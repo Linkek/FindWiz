@@ -2,6 +2,7 @@
 
 mod startup;
 mod status;
+mod storage;
 
 use std::collections::BTreeSet;
 use std::env;
@@ -34,6 +35,7 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const UNWATCHED_INTERVAL: Duration = Duration::from_secs(60);
 const WATCH_DELAY: Duration = Duration::from_millis(300);
 const SETTINGS_INTERVAL: Duration = Duration::from_secs(2);
+const WAL_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const WRITER_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_PENDING_PATHS: usize = 4_096;
@@ -53,6 +55,12 @@ pub enum BackgroundEvent {
 pub struct Settings {
     #[serde(with = "native_paths")]
     pub roots: Vec<PathBuf>,
+    #[serde(
+        default,
+        with = "native_paths::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub index_directory: Option<PathBuf>,
 }
 
 pub fn state_dir() -> io::Result<PathBuf> {
@@ -145,23 +153,115 @@ pub fn settings_path(dir: &Path) -> PathBuf {
     dir.join("settings.json")
 }
 
-pub fn db_path(dir: &Path) -> PathBuf {
-    dir.join("index.sqlite3")
+pub fn db_path_for(dir: &Path, settings: &Settings) -> PathBuf {
+    match &settings.index_directory {
+        Some(base) => base.join(".findwiz-index").join("index.sqlite3"),
+        None => dir.join("index.sqlite3"),
+    }
+}
+
+/// Previous database retained when its handles could not be released after a move.
+pub fn retained_copy(dir: &Path) -> io::Result<Option<PathBuf>> {
+    storage::retained_copy(dir)
+}
+
+pub fn validate_storage_destination(dir: &Path, settings: &Settings) -> io::Result<()> {
+    storage::validate_storage_destination(dir, settings)
+}
+
+pub fn checked_db_path_for(dir: &Path, settings: &Settings) -> io::Result<PathBuf> {
+    storage::existing_database_path(dir, settings)
+}
+
+pub fn configured_db_path(dir: &Path) -> io::Result<PathBuf> {
+    storage::existing_database_path(dir, &load_settings(dir)?)
+}
+
+fn open_configured_index(dir: &Path, expected: Option<&Settings>) -> Result<Index, ServiceError> {
+    let settings = load_settings(dir)?;
+    if expected.is_some_and(|expected| *expected != settings) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Index settings changed during refresh",
+        )
+        .into());
+    }
+    let path = storage::existing_database_path(dir, &settings)?;
+    let managed = path.parent().expect("index path has a parent");
+    let mut index = Index::open(&path)?;
+    index.exclude_directory(dir)?;
+    if settings.index_directory.is_some() {
+        index.exclude_directory(managed)?;
+    }
+    Ok(index)
 }
 
 pub fn load_settings(dir: &Path) -> io::Result<Settings> {
     match fs::read(settings_path(dir)) {
-        Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other),
+        Ok(data) => {
+            let settings: Settings = serde_json::from_slice(&data).map_err(io::Error::other)?;
+            if settings
+                .index_directory
+                .as_deref()
+                .is_some_and(|p| !p.is_absolute())
+            {
+                return Err(io::Error::other(
+                    "The configured index folder must be an absolute path",
+                ));
+            }
+            Ok(settings)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(error) => Err(error),
     }
 }
 
 pub fn save_settings(dir: &Path, settings: &Settings) -> io::Result<()> {
+    save_checked(dir, None, settings)
+}
+
+pub fn save_settings_if_current(
+    dir: &Path,
+    expected: &Settings,
+    settings: &Settings,
+) -> io::Result<()> {
+    save_checked(dir, Some(expected), settings)
+}
+
+fn save_checked(dir: &Path, expected: Option<&Settings>, settings: &Settings) -> io::Result<()> {
+    if settings
+        .index_directory
+        .as_deref()
+        .is_some_and(|p| !p.is_absolute())
+    {
+        return Err(io::Error::other(
+            "The selected index folder must be an absolute path",
+        ));
+    }
     if settings.roots.iter().any(|root| !root.is_absolute()) {
         return Err(io::Error::other("Index roots must be absolute paths."));
     }
     prepare_state_dir(dir)?;
+    let _settings_lock = lock(dir, "settings.lock")?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Another process is changing FindWiz settings",
+        )
+    })?;
+    let current = load_settings(dir)?;
+    if expected.is_some_and(|expected| *expected != current) {
+        return Err(io::Error::other(
+            "FindWiz settings changed. Reopen Settings and try again.",
+        ));
+    }
+    if current.index_directory != settings.index_directory {
+        let _writer = lock_writer(dir)?;
+        return storage::relocate(dir, &current, settings);
+    }
+    write_settings_file(dir, settings)
+}
+
+fn write_settings_file(dir: &Path, settings: &Settings) -> io::Result<()> {
     let data = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
     write_atomic(&settings_path(dir), &data)
 }
@@ -231,8 +331,7 @@ pub fn refresh_once_with_progress(
     progress: impl FnMut(IndexProgress),
 ) -> Result<RebuildReport, ServiceError> {
     let _lock = lock_writer(dir)?;
-    let mut index = Index::open(&db_path(dir))?;
-    index.exclude_directory(dir)?;
+    let mut index = open_configured_index(dir, None)?;
     Ok(index.rebuild_live(roots, cancel, progress)?)
 }
 
@@ -357,17 +456,26 @@ fn record_event(
 }
 
 fn start_watcher(
-    roots: &[PathBuf],
+    settings: &Settings,
     state: &Path,
     pending: &Arc<Mutex<Pending>>,
     changed: &mpsc::SyncSender<()>,
 ) -> (Option<notify::RecommendedWatcher>, Vec<PathBuf>) {
+    let roots = &settings.roots;
     if roots.is_empty() {
         return (None, Vec::new());
     }
     let mut states = vec![watch_key(state)];
     if let Ok(physical) = fs::canonicalize(state) {
         states.push(watch_key(&physical));
+    }
+    if settings.index_directory.is_some() {
+        let managed = db_path_for(state, settings);
+        let folder = managed.parent().expect("index path has a parent");
+        states.push(watch_key(folder));
+        if let Ok(physical) = fs::canonicalize(folder) {
+            states.push(watch_key(&physical));
+        }
     }
     let watched: Vec<_> = roots
         .iter()
@@ -451,8 +559,7 @@ pub fn run_login_background(dir: &Path, cancel: &AtomicBool) -> Result<(), Servi
 
 fn apply_changes(dir: &Path, changes: Pending, cancel: &AtomicBool) -> Result<bool, ServiceError> {
     let _lock = lock_writer(dir)?;
-    let mut index = Index::open(&db_path(dir))?;
-    index.exclude_directory(dir)?;
+    let mut index = open_configured_index(dir, None)?;
     let paths: Vec<_> = changes.paths.into_iter().collect();
     match index.apply_file_changes(&paths, cancel)? {
         FileChanges::Applied { changed } => Ok(changed != 0),
@@ -467,7 +574,7 @@ fn apply_changes(dir: &Path, changes: Pending, cancel: &AtomicBool) -> Result<bo
 
 fn refresh_available(
     dir: &Path,
-    roots: &[PathBuf],
+    settings: &Settings,
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(BackgroundEvent),
 ) -> Result<(RebuildReport, BTreeSet<PathBuf>), ServiceError> {
@@ -475,7 +582,7 @@ fn refresh_available(
     let mut available = Vec::new();
     let mut unavailable = Vec::new();
     let mounts = Mounts::read();
-    for root in roots {
+    for root in &settings.roots {
         if cancel.load(Ordering::Relaxed) {
             return Err(IndexError::Cancelled.into());
         }
@@ -490,8 +597,7 @@ fn refresh_available(
             Err(error) => return Err(error.into()),
         }
     }
-    let mut index = Index::open(&db_path(dir))?;
-    index.exclude_directory(dir)?;
+    let mut index = open_configured_index(dir, Some(settings))?;
     let mut report = loop {
         on_event(BackgroundEvent::Unavailable(unavailable.clone()));
         let paths: Vec<_> = available.iter().map(|(_, path)| path.clone()).collect();
@@ -526,8 +632,7 @@ fn refresh_unwatched(
     emit: &mut dyn FnMut(BackgroundEvent),
 ) -> Result<(), ServiceError> {
     let _lock = lock_writer(dir)?;
-    let mut index = Index::open(&db_path(dir))?;
-    index.exclude_directory(dir)?;
+    let mut index = open_configured_index(dir, None)?;
     for root in roots {
         emit(BackgroundEvent::Checking(Some(root.clone())));
         index.refresh_root(root, cancel)?;
@@ -567,6 +672,7 @@ fn run_background_inner(
     let mut unavailable = BTreeSet::new();
     let mut network = Vec::new();
     let mut next_read = Instant::now();
+    let mut next_wal_check = Instant::now() + WAL_RETRY_INTERVAL;
     let mut next_periodic = Instant::now();
     let mut next_unwatched = Instant::now() + UNWATCHED_INTERVAL;
     let mut next_update = None;
@@ -575,6 +681,14 @@ fn run_background_inner(
 
     while !cancel.load(Ordering::Relaxed) {
         let now = Instant::now();
+        if now >= next_wal_check {
+            if let Ok(_writer) = lock_writer(dir)
+                && let Ok(path) = configured_db_path(dir)
+            {
+                let _ = Index::reclaim_idle_wal(&path);
+            }
+            next_wal_check = Instant::now() + WAL_RETRY_INTERVAL;
+        }
         let mut roots_changed = false;
         if now >= next_read {
             next_read = now + SETTINGS_INTERVAL;
@@ -593,8 +707,7 @@ fn run_background_inner(
                             emit(BackgroundEvent::Checking(Some(root.clone())));
                         }
                         drop(watcher.take());
-                        (watcher, unwatched) =
-                            start_watcher(&settings.roots, dir, &pending, &sender);
+                        (watcher, unwatched) = start_watcher(&settings, dir, &pending, &sender);
                         next_unwatched = now + UNWATCHED_INTERVAL;
                         next_periodic = now;
                         configured = Some(settings);
@@ -622,7 +735,7 @@ fn run_background_inner(
             next_update = None;
             let changes =
                 std::mem::take(&mut *pending.lock().unwrap_or_else(|error| error.into_inner()));
-            if settings.roots.is_empty() && !db_path(dir).exists() {
+            if settings.roots.is_empty() && !db_path_for(dir, settings).exists() {
                 drop(watcher.take());
                 next_periodic = now + RECONCILE_INTERVAL;
             } else {
@@ -635,10 +748,9 @@ fn run_background_inner(
                             emit(BackgroundEvent::Checking(Some(root.clone())));
                         }
                         drop(watcher.take());
-                        (watcher, unwatched) =
-                            start_watcher(&settings.roots, dir, &pending, &sender);
+                        (watcher, unwatched) = start_watcher(settings, dir, &pending, &sender);
                     }
-                    refresh_available(dir, &settings.roots, cancel, &mut emit).map(Some)
+                    refresh_available(dir, settings, cancel, &mut emit).map(Some)
                 } else if changes.paths.is_empty() {
                     Ok(None)
                 } else {
@@ -709,7 +821,7 @@ fn run_background_inner(
             if let Some(watcher) = &mut watcher {
                 unwatched = watch_roots(watcher, &previous);
             } else {
-                (watcher, unwatched) = start_watcher(&settings.roots, dir, &pending, &sender);
+                (watcher, unwatched) = start_watcher(settings, dir, &pending, &sender);
             }
             let active: BTreeSet<_> = previous
                 .into_iter()
@@ -764,6 +876,7 @@ mod tests {
         assert_eq!(load_settings(dir.path()).unwrap(), Settings::default());
         let settings = Settings {
             roots: vec![dir.path().join("Work & photos")],
+            ..Default::default()
         };
         save_settings(dir.path(), &settings).unwrap();
         assert_eq!(load_settings(dir.path()).unwrap(), settings);
@@ -779,7 +892,10 @@ mod tests {
         let path = dir
             .path()
             .join(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
-        let settings = Settings { roots: vec![path] };
+        let settings = Settings {
+            roots: vec![path],
+            ..Default::default()
+        };
         save_settings(dir.path(), &settings).unwrap();
         assert_eq!(load_settings(dir.path()).unwrap(), settings);
     }
@@ -849,7 +965,8 @@ mod tests {
                             && matches!(&event, BackgroundEvent::Progress(progress)
                                 if progress.visible && progress.current_path.is_some())
                         {
-                            let index = Index::open_read_only(&db_path(state)).unwrap();
+                            let index =
+                                Index::open_read_only(&configured_db_path(state).unwrap()).unwrap();
                             if !index
                                 .search("deleted-during-initial", 1)
                                 .unwrap()
@@ -885,6 +1002,7 @@ mod tests {
             let complete = |event| matches!(event, BackgroundEvent::Updated(Some(_)));
             let settings = Settings {
                 roots: vec![local.clone(), offline.clone()],
+                ..Default::default()
             };
             save_settings(&state, &settings).unwrap();
             event(&|event| {
@@ -898,7 +1016,7 @@ mod tests {
             assert_eq!(observed.unavailable[0].0, offline);
             assert!(observed.updated_at.is_some());
             assert!(observed.report_updated_at.is_some());
-            let reader = Index::open_read_only(&db_path(&state)).unwrap();
+            let reader = Index::open_read_only(&configured_db_path(&state).unwrap()).unwrap();
             assert!(!removed_during_scan.exists());
             assert_eq!(reader.search("local-first", 10).unwrap().len(), 1);
             assert_eq!(reader.stats().unwrap().roots, 1);

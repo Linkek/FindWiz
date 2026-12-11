@@ -239,6 +239,47 @@ fn a_superseded_initial_scan_cannot_write_into_the_winning_snapshot() {
 }
 
 #[test]
+fn cumulative_exclusions_apply_to_rebuilds_and_file_updates() {
+    let (_temp, base) = fixture();
+    let root = base.join("scan");
+    let profile = root.join("profile");
+    let storage_parent = root.join("storage-parent");
+    let storage = storage_parent.join(".findwiz");
+    fs::create_dir_all(&profile).unwrap();
+    fs::create_dir_all(&storage).unwrap();
+    let profile_file = profile.join("exclude-profile.txt");
+    let storage_file = storage.join("exclude-storage.txt");
+    let sibling_file = storage_parent.join("keep-sibling.txt");
+    for path in [&profile_file, &storage_file, &sibling_file] {
+        file(path);
+    }
+
+    let mut index = Index::open(&storage.join("index.sqlite3")).unwrap();
+    index.exclude_directory(&profile).unwrap();
+    index.exclude_directory(&storage).unwrap();
+    let cancel = AtomicBool::new(false);
+    index.rebuild(std::slice::from_ref(&root), &cancel).unwrap();
+    assert!(index.search("exclude", 10).unwrap().is_empty());
+    assert!(index.contains_path(&sibling_file).unwrap());
+
+    let new_profile = profile.join("exclude-new-profile.txt");
+    let new_storage = storage.join("exclude-new-storage.txt");
+    file(&new_profile);
+    file(&new_storage);
+    assert_eq!(
+        index
+            .apply_file_changes(&[new_profile, new_storage], &cancel)
+            .unwrap(),
+        FileChanges::Applied { changed: 0 }
+    );
+    index.refresh_root(&root, &cancel).unwrap();
+    assert!(index.search("exclude", 10).unwrap().is_empty());
+    index.rebuild_live(&[root], &cancel, |_| {}).unwrap();
+    assert!(index.search("exclude", 10).unwrap().is_empty());
+    assert!(index.contains_path(&sibling_file).unwrap());
+}
+
+#[test]
 fn apply_file_creates_edits_deletes_and_a_pair_of_rename_endpoints() {
     let (_temp, base) = fixture();
     let root = base.join("scan");

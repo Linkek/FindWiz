@@ -1,0 +1,411 @@
+use std::fs::{self, Metadata, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, SystemTime};
+
+use rusqlite::{Connection, OpenFlags};
+
+use super::{Settings, db_path_for, load_settings, write_atomic, write_settings_file};
+use crate::index::Index;
+use crate::index::boundary::Mounts;
+use crate::native_paths::Encoded;
+
+const SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
+const RETAINED_COPY: &str = "retained-index.json";
+
+/// Writers may initialize the default store but must never recreate a missing
+/// custom store. An unavailable mount can otherwise look like an empty folder.
+pub(super) fn existing_database_path(dir: &Path, settings: &Settings) -> io::Result<PathBuf> {
+    resolve_database_path(dir, settings, Store::Existing)
+}
+
+pub(super) fn validate_storage_destination(dir: &Path, settings: &Settings) -> io::Result<()> {
+    let destination = resolve_database_path(dir, settings, Store::Probe)?;
+    let current = load_settings(dir)?;
+    if existing_database_path(dir, &current).is_ok_and(|source| source == destination) {
+        return Ok(());
+    }
+    validate_destination(&destination, settings.index_directory.is_some())
+}
+
+/// The caller holds the profile's writer lock through publication and cleanup.
+pub(super) fn relocate(dir: &Path, current: &Settings, next: &Settings) -> io::Result<()> {
+    let source = existing_database_path(dir, current)?;
+    let destination = resolve_database_path(dir, next, Store::Create)?;
+    if source == destination {
+        return write_settings_file(dir, next);
+    }
+
+    validate_destination(&destination, next.index_directory.is_some())?;
+    let source_stamp = file_stamp(&source)?;
+    if source_stamp.is_none() && (current.index_directory.is_some() || has_sidecars(&source)?) {
+        return Err(unavailable(&source));
+    }
+
+    let mut undo = if source_stamp.is_some() {
+        validate_sidecars(&source)?;
+        let mut reader = Index::open_read_only(&source).map_err(io::Error::other)?;
+        reader
+            .compact_into(&destination, Arc::new(AtomicBool::new(false)))
+            .map_err(io::Error::other)?;
+        Rollback::new(&destination)?
+    } else {
+        // Reserve the pathname before opening SQLite, including when another
+        // independent profile is concurrently selecting this same folder.
+        drop(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)?,
+        );
+        let undo = Rollback::new(&destination)?;
+        drop(Index::open(&destination).map_err(io::Error::other)?);
+        undo
+    };
+
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&destination)?
+        .sync_all()?;
+    sync_directory(destination.parent().expect("database parent"))?;
+    write_settings_file(dir, next)?;
+    // The configuration now points at the verified destination. Any cleanup
+    // failure after this point must preserve it and must not report a rollback.
+    undo.published = true;
+
+    if let Some(stamp) = source_stamp {
+        let safely_removed =
+            sync_directory(dir).is_ok() && retire_source(&source, &stamp).unwrap_or(false);
+        if !safely_removed && let Ok(note) = serde_json::to_vec(&Encoded::from_path(&source)) {
+            let _ = write_atomic(&dir.join(RETAINED_COPY), &note);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn retained_copy(dir: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::read(dir.join(RETAINED_COPY)) {
+        Ok(data) => serde_json::from_slice::<Encoded>(&data)
+            .map(|path| Some(path.into_path()))
+            .map_err(io::Error::other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Store {
+    Existing,
+    Probe,
+    Create,
+}
+
+fn resolve_database_path(dir: &Path, settings: &Settings, mode: Store) -> io::Result<PathBuf> {
+    let path = db_path_for(dir, settings);
+    let parent = path.parent().expect("database parent");
+    let Some(base) = &settings.index_directory else {
+        return match fs::canonicalize(parent) {
+            Ok(parent) => Ok(parent.join(path.file_name().unwrap())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path),
+            Err(error) => Err(storage_error(parent, error)),
+        };
+    };
+    if !base.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The index storage folder must be an absolute path.",
+        ));
+    }
+    let mounts = Mounts::read();
+    reject_network(&mounts, base)?;
+    let base = fs::canonicalize(base).map_err(|error| storage_error(base, error))?;
+    reject_network(&mounts, &base)?;
+    if !base.is_dir() {
+        return Err(unavailable(&base));
+    }
+    let managed = base.join(parent.file_name().expect("managed folder name"));
+    if mode == Store::Create {
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        match builder.create(&managed) {
+            Ok(()) => sync_directory(&base)?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(storage_error(&managed, error)),
+        }
+    }
+    let metadata = match fs::symlink_metadata(&managed) {
+        Ok(metadata) => metadata,
+        Err(error) if mode == Store::Probe && error.kind() == io::ErrorKind::NotFound => {
+            return Ok(managed.join(path.file_name().unwrap()));
+        }
+        Err(error) => return Err(storage_error(&managed, error)),
+    };
+    if !metadata.is_dir() || is_link(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "The managed index folder must be a real directory: {}",
+                managed.display()
+            ),
+        ));
+    }
+    let database = managed.join(path.file_name().unwrap());
+    if mode == Store::Existing && !exists(&database)? {
+        return Err(unavailable(&database));
+    }
+    Ok(database)
+}
+
+fn reject_network(mounts: &Mounts, path: &Path) -> io::Result<()> {
+    if mounts.is_network(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "The index storage folder must be on a local disk: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn unavailable(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("Index storage is unavailable: {}", path.display()),
+    )
+}
+
+fn storage_error(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("Could not access index storage {}: {error}", path.display()),
+    )
+}
+
+fn validate_destination(path: &Path, managed: bool) -> io::Result<()> {
+    let occupied = exists(path)? || has_sidecars(path)?;
+    let parent = path.parent().expect("database parent");
+    let contains_other_files =
+        managed && exists(parent)? && fs::read_dir(parent)?.next().transpose()?.is_some();
+    if occupied || contains_other_files {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("Index storage is already occupied: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(storage_error(path, error)),
+    }
+}
+
+fn has_sidecars(path: &Path) -> io::Result<bool> {
+    for suffix in SIDECARS {
+        if exists(&sidecar(path, suffix))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn validate_sidecars(path: &Path) -> io::Result<()> {
+    for suffix in SIDECARS {
+        let sidecar = sidecar(path, suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(metadata) if metadata.is_file() && !is_link(&metadata) => {}
+            Ok(_) => {
+                return Err(storage_error(
+                    &sidecar,
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Expected a regular SQLite sidecar file",
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(storage_error(&sidecar, error)),
+        }
+    }
+    Ok(())
+}
+
+fn is_link(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
+type Identity = (u64, u64);
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    identity: Identity,
+    len: u64,
+    modified: SystemTime,
+}
+
+fn file_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
+    let Some(identity) = file_identity(path)? else {
+        return Ok(None);
+    };
+    let metadata = fs::metadata(path)?;
+    Ok(Some(FileStamp {
+        identity,
+        len: metadata.len(),
+        modified: metadata.modified()?,
+    }))
+}
+
+fn file_identity(path: &Path) -> io::Result<Option<Identity>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !is_link(&metadata) => {
+            regular_file_identity(path, &metadata).map(Some)
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Expected a regular index file at {}", path.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(storage_error(path, error)),
+    }
+}
+
+#[cfg(unix)]
+fn regular_file_identity(_path: &Path, metadata: &Metadata) -> io::Result<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn regular_file_identity(path: &Path, _metadata: &Metadata) -> io::Result<Identity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    };
+
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut details = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file owns a valid handle and details is a writable record.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut details) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        u64::from(details.dwVolumeSerialNumber),
+        (u64::from(details.nFileIndexHigh) << 32) | u64::from(details.nFileIndexLow),
+    ))
+}
+
+fn remove_if_unchanged(path: &Path, identity: &Identity) -> io::Result<bool> {
+    // A live WAL or reader may still need the old snapshot. Leave the entire
+    // source in place rather than deleting any of its SQLite sidecars.
+    if has_sidecars(path)? || identity.1 == 0 || file_identity(path)?.as_ref() != Some(identity) {
+        return Ok(false);
+    }
+    fs::remove_file(path)?;
+    Ok(true)
+}
+
+fn retire_source(path: &Path, stamp: &FileStamp) -> io::Result<bool> {
+    if file_stamp(path)?.as_ref() != Some(stamp) {
+        return Ok(false);
+    }
+    if has_sidecars(path)? {
+        validate_sidecars(path)?;
+        // SQLite can leave empty reader-created WAL and shared memory files.
+        // Retire these with SQLite's own locks and without migrating the old
+        // database. Preserve the copy if a genuine write journal remains.
+        let wal = sidecar(path, "-wal");
+        if fs::metadata(&wal).is_ok_and(|metadata| metadata.len() > 0)
+            || exists(&sidecar(path, "-journal"))?
+        {
+            return Ok(false);
+        }
+        let old = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(io::Error::other)?;
+        old.busy_timeout(Duration::ZERO).map_err(io::Error::other)?;
+        let mode = old
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(io::Error::other)?;
+        if mode != "delete" {
+            return Ok(false);
+        }
+    }
+    remove_if_unchanged(path, &stamp.identity)
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    {
+        // std I/O does not expose a portable Windows directory flush. Files
+        // themselves are flushed and settings publication is atomic.
+        let _ = path;
+    }
+    Ok(())
+}
+
+struct Rollback {
+    path: PathBuf,
+    identity: Identity,
+    published: bool,
+}
+
+impl Rollback {
+    fn new(path: &Path) -> io::Result<Self> {
+        let identity = file_identity(path)?.ok_or_else(|| unavailable(path))?;
+        Ok(Self {
+            path: path.to_owned(),
+            identity,
+            published: false,
+        })
+    }
+}
+
+impl Drop for Rollback {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = remove_if_unchanged(&self.path, &self.identity);
+        }
+    }
+}

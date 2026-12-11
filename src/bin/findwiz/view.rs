@@ -6,8 +6,10 @@ use eframe::egui::{
     RichText, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 use findwiz::index::{EntryKind, SearchHit};
+use findwiz::service::{self, Settings};
 
 use super::drives::{self, DriveKind, DriveRoot};
+use super::worker::FolderPicker;
 use super::{FindWiz, SourceSelection, matches_drive};
 
 use wiz_ui::{ACCENT, BG, LINE, MUTED, PANEL, SURFACE};
@@ -25,13 +27,19 @@ enum ResultAction {
 enum SettingsAction {
     Close,
     Sources(SourceAction),
-    Save(Vec<PathBuf>),
+    Storage(StorageAction),
+    Save(Settings),
     SetLogin(bool),
 }
 
 enum SourceAction {
     PickFolder,
     RefreshDrives,
+}
+
+enum StorageAction {
+    Browse,
+    Default,
 }
 
 struct SourceOptions<'a> {
@@ -173,7 +181,7 @@ impl FindWiz {
                 if !self.settings.roots.is_empty()
                     && ui
                         .add_enabled(
-                            !self.sources_pending
+                            !self.settings_pending
                                 && !self.refresh_pending
                                 && self.awaiting_update.is_none()
                                 && self.checking.is_none()
@@ -251,7 +259,7 @@ impl FindWiz {
                 );
                 ui.add_space(6.0);
                 let source_action = ui
-                    .add_enabled_ui(!self.sources_pending, |ui| {
+                    .add_enabled_ui(!self.settings_pending, |ui| {
                         source_controls(
                             ui,
                             &mut self.onboarding,
@@ -270,19 +278,28 @@ impl FindWiz {
                     self.apply_source_action(action);
                 }
                 ui.separator();
+                if let Some(action) =
+                    self.index_storage_controls(ui, self.onboarding_index_directory.as_deref())
+                {
+                    self.apply_storage_action(action, self.onboarding_index_directory.clone());
+                }
+                ui.separator();
                 if let Some(enabled) = self.login_controls(ui) {
                     self.set_login(enabled);
                 }
                 if ui
                     .add_enabled(
                         !self.onboarding.roots.is_empty()
-                            && !self.sources_pending
+                            && !self.settings_pending
                             && !self.picker_open,
                         primary("Start indexing"),
                     )
                     .clicked()
                 {
-                    self.save_sources(self.onboarding.roots.clone());
+                    self.save_settings(Settings {
+                        roots: self.onboarding.roots.clone(),
+                        index_directory: self.onboarding_index_directory.clone(),
+                    });
                 }
             });
     }
@@ -388,9 +405,9 @@ impl FindWiz {
 
     fn status(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            if self.sources_pending {
+            if self.settings_pending {
                 ui.spinner();
-                ui.label("Saving search sources…");
+                ui.label("Saving settings…");
             } else if self.checking.is_some() {
                 ui.spinner();
                 ui.label("Checking source…");
@@ -497,6 +514,15 @@ impl FindWiz {
         if let Some(error) = &self.watch_error {
             ui.colored_label(AMBER, error);
         }
+        if let Some(path) = self
+            .overview
+            .as_ref()
+            .and_then(|overview| overview.retained_copy.as_deref())
+        {
+            let note = format!("The previous index copy is still at {}", path.display());
+            ui.add(egui::Label::new(RichText::new(&note).color(AMBER)).truncate())
+                .on_hover_text(note);
+        }
     }
 
     fn show_preferences(&mut self, context: &egui::Context) {
@@ -511,9 +537,16 @@ impl FindWiz {
         match response.inner {
             Some(SettingsAction::Close) => self.close_preferences(),
             Some(SettingsAction::Sources(action)) => self.apply_source_action(action),
-            Some(SettingsAction::Save(roots)) => self.save_sources(roots),
+            Some(SettingsAction::Storage(action)) => {
+                let initial = self
+                    .preferences
+                    .as_ref()
+                    .and_then(|prefs| prefs.index_directory.clone());
+                self.apply_storage_action(action, initial);
+            }
+            Some(SettingsAction::Save(settings)) => self.save_settings(settings),
             Some(SettingsAction::SetLogin(enabled)) => self.set_login(enabled),
-            None if response.should_close() && !self.picker_open && !self.sources_pending => {
+            None if response.should_close() && !self.picker_open && !self.settings_pending => {
                 self.close_preferences();
             }
             None => {}
@@ -529,7 +562,7 @@ impl FindWiz {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add_enabled(
-                        !self.picker_open && !self.sources_pending,
+                        !self.picker_open && !self.settings_pending,
                         egui::Button::new("Close"),
                     )
                     .clicked()
@@ -541,7 +574,7 @@ impl FindWiz {
         ui.add_space(5.0);
         ui.label(RichText::new("Search sources").strong());
         let source_action = ui
-            .add_enabled_ui(!self.sources_pending, |ui| {
+            .add_enabled_ui(!self.settings_pending, |ui| {
                 source_controls(
                     ui,
                     &mut prefs.sources,
@@ -579,41 +612,118 @@ impl FindWiz {
             );
         }
         ui.separator();
+        let draft = self.preferences.as_ref()?.index_directory.as_deref();
+        if let Some(storage_action) = self.index_storage_controls(ui, draft) {
+            action = Some(SettingsAction::Storage(storage_action));
+        }
+        ui.separator();
         if let Some(enabled) = self.login_controls(ui) {
             action = Some(SettingsAction::SetLogin(enabled));
         }
         #[cfg(windows)]
         self.tray_shortcut(ui);
-        if let Some(error) = &self.error {
+        if self.settings_pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Saving settings…");
+            });
+        } else if let Some(error) = &self.error {
             ui.colored_label(AMBER, error);
         }
         ui.add_space(3.0);
-        let roots = &self.preferences.as_ref()?.sources.roots;
-        let changed = self.settings.roots != *roots;
-        let label = if changed && roots.is_empty() {
-            "Clear index"
-        } else {
-            "Save sources"
+        let prefs = self.preferences.as_ref()?;
+        let roots = &prefs.sources.roots;
+        let sources_changed = self.settings.roots != *roots;
+        let storage_changed = self.settings.index_directory != prefs.index_directory;
+        let label = match (sources_changed, storage_changed) {
+            (true, true) => "Save changes",
+            (false, true) => "Save storage",
+            (true, false) if roots.is_empty() => "Clear index",
+            _ => "Save sources",
         };
         if ui
             .add_enabled(
-                changed && !self.sources_pending && !self.picker_open && self.directory.is_some(),
+                (sources_changed || storage_changed)
+                    && !self.settings_pending
+                    && !self.picker_open
+                    && self.directory.is_some(),
                 primary(label),
             )
             .clicked()
         {
-            action = Some(SettingsAction::Save(roots.clone()));
+            action = Some(SettingsAction::Save(Settings {
+                roots: roots.clone(),
+                index_directory: prefs.index_directory.clone(),
+            }));
         }
         action
     }
 
     fn apply_source_action(&mut self, action: SourceAction) {
         match action {
-            SourceAction::PickFolder => self.pick_folder(),
+            SourceAction::PickFolder => self.pick_folder(FolderPicker::Source, None),
             SourceAction::RefreshDrives => {
                 self.drives = None;
                 self.workers.discover_drives();
             }
+        }
+    }
+
+    fn index_storage_controls(&self, ui: &mut Ui, draft: Option<&Path>) -> Option<StorageAction> {
+        let mut action = None;
+        let enabled = self.directory.is_some() && !self.settings_pending && !self.picker_open;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Index storage").strong());
+            if ui
+                .add_enabled(enabled, egui::Button::new("Choose index folder…").small())
+                .clicked()
+            {
+                action = Some(StorageAction::Browse);
+            }
+            if draft.is_some()
+                && ui
+                    .add_enabled(enabled, egui::Button::new("Use default").small())
+                    .clicked()
+            {
+                action = Some(StorageAction::Default);
+            }
+        });
+        let database = self.directory.as_ref().map(|directory| {
+            service::db_path_for(
+                directory,
+                &Settings {
+                    index_directory: draft.map(Path::to_path_buf),
+                    ..Settings::default()
+                },
+            )
+        });
+        if let Some(path) = database.as_deref().and_then(Path::parent) {
+            let path = path.to_string_lossy();
+            ui.add(egui::Label::new(RichText::new(path.as_ref()).color(MUTED)).truncate())
+                .on_hover_text(path.as_ref());
+        }
+        if draft == self.settings.index_directory.as_deref()
+            && let Some(bytes) = self
+                .overview
+                .as_ref()
+                .and_then(|overview| overview.disk_bytes)
+        {
+            ui.label(
+                RichText::new(format!("{} bytes on disk", count(bytes)))
+                    .small()
+                    .color(MUTED),
+            );
+        }
+        action
+    }
+
+    fn apply_storage_action(&mut self, action: StorageAction, initial: Option<PathBuf>) {
+        match action {
+            StorageAction::Browse => self.pick_folder(
+                FolderPicker::IndexStorage,
+                initial.or_else(|| self.directory.clone()),
+            ),
+            StorageAction::Default => self.set_index_directory(None),
         }
     }
 

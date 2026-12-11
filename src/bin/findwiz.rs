@@ -25,9 +25,10 @@ use drives::DriveRoot;
 use eframe::egui;
 use findwiz::index::{IndexProgress, RebuildReport};
 use findwiz::service::{self, BackgroundEvent, BackgroundStatus, Settings};
-use worker::{Event, Overview, SearchResult, Workers};
+use worker::{Event, FolderPicker, Overview, SearchResult, Workers};
 
 const INDEX_POLL_INTERVAL: Duration = Duration::from_millis(750);
+const IDLE_INDEX_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const WATCHER_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Eq, PartialEq)]
@@ -171,6 +172,7 @@ fn matches_drive(root: &Path, drive: &DriveRoot) -> bool {
 
 struct Preferences {
     sources: SourceSelection,
+    index_directory: Option<PathBuf>,
     #[cfg(windows)]
     windows_search: std::collections::HashMap<PathBuf, Result<bool, String>>,
     #[cfg(windows)]
@@ -195,7 +197,10 @@ struct FindWiz {
     watch_error: Option<String>,
     external_watcher: bool,
     awaiting_update: Option<SystemTime>,
-    sources_pending: bool,
+    settings_pending: bool,
+    storage_detached: bool,
+    reader_closing: bool,
+    pending_storage_save: Option<Settings>,
     refresh_pending: bool,
     query: String,
     focus_query: bool,
@@ -208,6 +213,7 @@ struct FindWiz {
     scroll_to_selected: bool,
     preferences: Option<Preferences>,
     onboarding: SourceSelection,
+    onboarding_index_directory: Option<PathBuf>,
     picker_open: bool,
     file_action_pending: bool,
     login: Option<bool>,
@@ -254,7 +260,10 @@ impl FindWiz {
             watch_error: None,
             external_watcher: false,
             awaiting_update: None,
-            sources_pending: false,
+            settings_pending: false,
+            storage_detached: false,
+            reader_closing: false,
+            pending_storage_save: None,
             refresh_pending: false,
             query,
             focus_query: true,
@@ -267,6 +276,7 @@ impl FindWiz {
             scroll_to_selected: false,
             preferences: None,
             onboarding: SourceSelection::default(),
+            onboarding_index_directory: None,
             picker_open: false,
             file_action_pending: false,
             login: None,
@@ -288,8 +298,10 @@ impl FindWiz {
         while let Ok(event) = self.workers.events.try_recv() {
             match event {
                 Event::Started(Ok((directory, settings))) => {
-                    self.workers.open_index(&directory);
                     self.directory = Some(directory);
+                    self.open_configured_index(&settings);
+                    self.onboarding_index_directory
+                        .clone_from(&settings.index_directory);
                     self.settings = settings;
                     if !self.settings.roots.is_empty() {
                         self.watch_due = Some(Instant::now());
@@ -301,7 +313,7 @@ impl FindWiz {
                 }
                 Event::SuggestedFolders(suggested) => self.suggested = suggested,
                 Event::Drives(drives) => self.drives = Some(drives),
-                Event::Overview(result) => {
+                Event::Overview(reader, result) if self.workers.is_current_reader(reader) => {
                     self.overview_pending = false;
                     match result {
                         Ok(overview) => self.update_overview(overview),
@@ -310,6 +322,16 @@ impl FindWiz {
                         }
                     }
                 }
+                Event::Overview(..) => {}
+                Event::SettingsChanged(reader, settings)
+                    if self.workers.is_current_reader(reader) =>
+                {
+                    self.overview_pending = false;
+                    if !self.settings_pending {
+                        self.apply_external_settings(settings);
+                    }
+                }
+                Event::SettingsChanged(..) => {}
                 Event::Search(generation, result) if generation == self.generation => {
                     self.search = None;
                     match result {
@@ -325,17 +347,35 @@ impl FindWiz {
                     }
                 }
                 Event::Search(..) => {}
+                Event::StorageChecked(result) => match result {
+                    Ok(settings) => self.detach_for_storage_save(settings),
+                    Err(error) => {
+                        self.settings_pending = false;
+                        self.error = Some(format!("Could not use that index folder. {error}"));
+                    }
+                },
+                Event::IndexClosed => self.reader_closing = false,
                 Event::SettingsSaved(requested_at, result) => {
-                    self.sources_pending = false;
+                    self.settings_pending = false;
+                    let storage_detached = std::mem::take(&mut self.storage_detached);
                     match result {
                         Ok(settings) => {
+                            let storage_changed =
+                                self.settings.index_directory != settings.index_directory;
+                            if storage_changed {
+                                self.open_configured_index(&settings);
+                            }
+                            if self.settings.roots != settings.roots {
+                                self.onboarding = SourceSelection::default();
+                            }
+                            self.onboarding_index_directory
+                                .clone_from(&settings.index_directory);
                             self.settings = settings;
                             self.report = None;
                             self.progress = None;
                             self.checking = None;
                             self.unavailable_sources.clear();
                             self.awaiting_update = Some(requested_at);
-                            self.onboarding = SourceSelection::default();
                             if let Some(watcher) = &self.watcher {
                                 watcher.store(true, Ordering::Relaxed);
                             }
@@ -344,7 +384,16 @@ impl FindWiz {
                             self.schedule_search(Duration::ZERO);
                         }
                         Err(error) => {
-                            self.error = Some(format!("Could not save your sources. {error}"))
+                            if storage_detached {
+                                let current = self.settings.clone();
+                                self.open_configured_index(&current);
+                                if !current.roots.is_empty() || self.awaiting_update.is_some() {
+                                    self.watch_due = Some(Instant::now());
+                                }
+                                self.schedule_search(Duration::ZERO);
+                            }
+                            self.error =
+                                Some(format!("Could not save your FindWiz settings. {error}"))
                         }
                     }
                 }
@@ -378,7 +427,8 @@ impl FindWiz {
                         self.watch_error =
                             Some(format!("Could not update the index. {error}. Retrying…"));
                     }
-                    if self.watch_due.is_none()
+                    if !self.storage_detached
+                        && self.watch_due.is_none()
                         && (!self.settings.roots.is_empty() || self.awaiting_update.is_some())
                     {
                         self.watch_due = Some(Instant::now() + WATCHER_RETRY);
@@ -397,14 +447,21 @@ impl FindWiz {
                         }
                     }
                 }
-                Event::Picked(picked) => {
+                Event::Picked(picker, picked) => {
                     self.picker_open = false;
                     if let Some(path) = picked {
-                        let sources = self
-                            .preferences
-                            .as_mut()
-                            .map_or(&mut self.onboarding, |preferences| &mut preferences.sources);
-                        sources.add(path, self.drives.as_deref().unwrap_or_default());
+                        match picker {
+                            FolderPicker::Source => {
+                                let sources = self
+                                    .preferences
+                                    .as_mut()
+                                    .map_or(&mut self.onboarding, |preferences| {
+                                        &mut preferences.sources
+                                    });
+                                sources.add(path, self.drives.as_deref().unwrap_or_default());
+                            }
+                            FolderPicker::IndexStorage => self.set_index_directory(Some(path)),
+                        }
                     }
                 }
                 Event::Opened(result) => {
@@ -421,6 +478,18 @@ impl FindWiz {
                     }
                 }
             }
+        }
+
+        if self.storage_detached {
+            if self.watcher.is_none()
+                && !self.reader_closing
+                && let Some(settings) = self.pending_storage_save.take()
+                && let Some(directory) = self.directory.clone()
+            {
+                self.workers
+                    .save_settings(directory, self.settings.clone(), settings);
+            }
+            return;
         }
 
         let now = Instant::now();
@@ -455,20 +524,64 @@ impl FindWiz {
                 context.request_repaint_after(wait);
             }
         }
-        if self.directory.is_some()
-            && !self.overview_pending
-            && (self.overview.is_none()
-                || self.watch_due.is_some()
-                || self.watcher.is_some()
-                || self.awaiting_update.is_some()
-                || !self.settings.roots.is_empty())
-        {
+        if self.directory.is_some() && !self.overview_pending {
             if self.overview_due <= now {
-                self.overview_pending = self.workers.overview(self.external_watcher);
-                self.overview_due = now + INDEX_POLL_INTERVAL;
+                self.overview_pending = self
+                    .workers
+                    .overview(self.external_watcher, self.settings.clone());
+                let interval = if self.settings.roots.is_empty() && self.awaiting_update.is_none() {
+                    IDLE_INDEX_POLL_INTERVAL
+                } else {
+                    INDEX_POLL_INTERVAL
+                };
+                self.overview_due = now + interval;
             } else {
                 context.request_repaint_after(self.overview_due - now);
             }
+        }
+    }
+
+    fn open_configured_index(&mut self, settings: &Settings) {
+        if let Some(directory) = &self.directory {
+            self.workers
+                .open_index(directory, settings.index_directory.clone());
+            self.overview = None;
+            self.overview_pending = false;
+            self.overview_due = Instant::now();
+            self.index_error = None;
+        }
+    }
+
+    fn apply_external_settings(&mut self, settings: Settings) {
+        let storage_changed = self.settings.index_directory != settings.index_directory;
+        if storage_changed {
+            self.open_configured_index(&settings);
+        }
+        if self.onboarding_index_directory == self.settings.index_directory {
+            self.onboarding_index_directory
+                .clone_from(&settings.index_directory);
+        }
+        if let Some(preferences) = &mut self.preferences {
+            if preferences.index_directory == self.settings.index_directory {
+                preferences
+                    .index_directory
+                    .clone_from(&settings.index_directory);
+            }
+            if preferences.sources.roots == self.settings.roots {
+                preferences.sources.roots.clone_from(&settings.roots);
+            }
+        }
+        self.settings = settings;
+        self.report = None;
+        self.progress = None;
+        self.checking = None;
+        self.unavailable_sources.clear();
+        self.awaiting_update = None;
+        if self.watcher.is_none() && self.watch_due.is_none() && !self.settings.roots.is_empty() {
+            self.watch_due = Some(Instant::now());
+        }
+        if storage_changed {
+            self.schedule_search(Duration::ZERO);
         }
     }
 
@@ -586,6 +699,7 @@ impl FindWiz {
                     roots: self.settings.roots.clone(),
                     ..Default::default()
                 },
+                index_directory: self.settings.index_directory.clone(),
                 #[cfg(windows)]
                 windows_search: std::collections::HashMap::new(),
                 #[cfg(windows)]
@@ -599,11 +713,21 @@ impl FindWiz {
         self.focus_query = true;
     }
 
-    fn pick_folder(&mut self) {
+    fn pick_folder(&mut self, picker: FolderPicker, initial: Option<PathBuf>) {
         if !self.picker_open {
             self.picker_open = true;
-            self.workers.pick_folder();
+            self.workers.pick_folder(picker, initial);
         }
+    }
+
+    fn set_index_directory(&mut self, chosen: Option<PathBuf>) {
+        let selection = self
+            .preferences
+            .as_mut()
+            .map_or(&mut self.onboarding_index_directory, |preferences| {
+                &mut preferences.index_directory
+            });
+        *selection = chosen;
     }
 
     fn start_watcher(&mut self) {
@@ -615,12 +739,28 @@ impl FindWiz {
         }
     }
 
-    fn save_sources(&mut self, roots: Vec<PathBuf>) {
+    fn save_settings(&mut self, settings: Settings) {
         if let Some(directory) = self.directory.clone() {
             self.error = None;
-            self.sources_pending = true;
-            self.workers.save_sources(directory, Settings { roots });
+            self.settings_pending = true;
+            if settings.index_directory != self.settings.index_directory {
+                self.workers.validate_storage(directory, settings);
+            } else {
+                self.workers
+                    .save_settings(directory, self.settings.clone(), settings);
+            }
         }
+    }
+
+    fn detach_for_storage_save(&mut self, settings: Settings) {
+        self.storage_detached = true;
+        self.pending_storage_save = Some(settings);
+        self.watch_due = None;
+        if let Some(watcher) = &self.watcher {
+            watcher.store(true, Ordering::Relaxed);
+        }
+        self.schedule_search(Duration::ZERO);
+        self.reader_closing = self.workers.close_index();
     }
 
     fn request_rebuild(&mut self) {

@@ -198,7 +198,8 @@ mod linux {
         if settings.roots.is_empty() {
             return None;
         }
-        let mut index = Index::open_read_only(&service::db_path(state)).ok()?;
+        let mut index =
+            Index::open_read_only(&service::checked_db_path_for(state, &settings).ok()?).ok()?;
         let hits = index
             .search_with_deadline(query, RESULT_LIMIT, deadline)
             .ok()?;
@@ -217,7 +218,8 @@ mod linux {
         if !in_roots(&hit.path, &settings.roots) {
             return None;
         }
-        let index = Index::open_read_only(&service::db_path(state)).ok()?;
+        let index =
+            Index::open_read_only(&service::checked_db_path_for(state, &settings).ok()?).ok()?;
         if !index.contains_path(&hit.path).ok()? || hit.path.canonicalize().ok()? != hit.path {
             return None;
         }

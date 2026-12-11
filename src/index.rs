@@ -3,6 +3,8 @@
 
 pub(crate) mod boundary;
 mod live;
+mod storage;
+mod wal;
 #[cfg(windows)]
 mod windows_dirs;
 use boundary::Mounts;
@@ -31,7 +33,7 @@ use unicode_normalization::UnicodeNormalization;
 use windows_dirs::read_entries;
 
 const APPLICATION_ID: i32 = 0x4649_4e44;
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const SEARCH_BATCH: i64 = 8192;
 const MAX_ISSUES: usize = 32;
 const MAX_DEPTH: usize = 128;
@@ -51,7 +53,6 @@ const SCHEMA: &str = "
     );
     CREATE INDEX entries_by_root ON entries(root_id);
     CREATE INDEX entries_by_name ON entries(search_key);
-    CREATE UNIQUE INDEX entries_by_path ON entries(path);
     CREATE VIRTUAL TABLE name_search USING fts5(
         search_key, content='entries', content_rowid='id', tokenize='trigram case_sensitive 1'
     );
@@ -161,21 +162,61 @@ impl RebuildReport {
 
 pub struct Index {
     db: Connection,
-    excluded: Option<ExcludedDirectory>,
+    excluded: Vec<ExcludedDirectory>,
+    writable_wal: Option<PathBuf>,
 }
 
 impl Index {
+    fn reclaim_wal(&self) {
+        if let Some(path) = &self.writable_wal {
+            wal::reclaim(&self.db, path);
+        }
+    }
+
+    /// Retry after a search pinned the WAL at the last commit. Opening an
+    /// existing database for this purpose must never create or migrate it.
+    pub(crate) fn reclaim_idle_wal(path: &Path) -> Result<(), IndexError> {
+        let wal = wal::path(path);
+        if !wal::oversized(&wal) {
+            return Ok(());
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let db = Connection::open_with_flags(database_path(path)?, flags)?;
+        db.busy_timeout(Duration::ZERO)?;
+        if matches!(database_version(&db)?, (APPLICATION_ID, 1 | SCHEMA_VERSION)) {
+            wal::reclaim(&db, &wal);
+        }
+        Ok(())
+    }
+
     /// Open a local database. Use separate connections for concurrent readers.
     pub fn open(path: &Path) -> Result<Self, IndexError> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let mut db = Connection::open_with_flags(database_path(path)?, flags)?;
-        db.busy_timeout(Duration::from_secs(3))?;
+        let database = database_path(path)?;
+        let mut db = Connection::open_with_flags(&database, flags)?;
+        db.busy_timeout(wal::WRITER_TIMEOUT)?;
+        storage::register_path_key(&db)?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "trusted_schema", false)?;
-        if database_version(&db)? == (0, 0) {
+        let version = database_version(&db)?;
+        let writable_wal = (database != Path::new(":memory:")).then(|| wal::path(&database));
+        db.pragma_update(None, "journal_size_limit", wal::RETAINED_BYTES)?;
+        if matches!(version, (APPLICATION_ID, 1 | SCHEMA_VERSION))
+            && let Some(path) = &writable_wal
+        {
+            wal::reclaim(&db, path);
+        }
+        if matches!(version, (0, 0) | (APPLICATION_ID, 1)) {
+            if version == (APPLICATION_ID, 1) {
+                // The new index sorts only fixed-width fingerprints and row IDs.
+                // Keep that sort off the system disk when the index lives elsewhere.
+                db.pragma_update(None, "temp_store", "MEMORY")?;
+            }
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (application_id, version) = database_version(&tx)?;
             if (application_id, version) == (0, 0) {
@@ -188,7 +229,12 @@ impl Index {
                     return Err(IndexError::UnsupportedDatabase);
                 }
                 tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(storage::PATH_LOOKUP_SCHEMA)?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            } else if (application_id, version) == (APPLICATION_ID, 1) {
+                tx.execute_batch("DROP INDEX entries_by_path;")?;
+                tx.execute_batch(storage::PATH_LOOKUP_SCHEMA)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             tx.commit()?;
@@ -201,7 +247,16 @@ impl Index {
             db.pragma_update(None, "journal_mode", "WAL")?;
         }
         db.execute_batch(live::SCAN_STATE_SCHEMA)?;
-        Ok(Self { db, excluded: None })
+        if version == (APPLICATION_ID, 1)
+            && let Some(path) = &writable_wal
+        {
+            wal::reclaim(&db, path);
+        }
+        Ok(Self {
+            db,
+            excluded: Vec::new(),
+            writable_wal,
+        })
     }
 
     /// Open an existing index without initializing or writing its schema.
@@ -211,14 +266,19 @@ impl Index {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let db = Connection::open_with_flags(database_path(path)?, flags)?;
         db.busy_timeout(Duration::from_millis(15))?;
+        storage::register_path_key(&db)?;
         db.pragma_update(None, "trusted_schema", false)?;
-        if database_version(&db)? != (APPLICATION_ID, SCHEMA_VERSION) {
+        if !matches!(database_version(&db)?, (APPLICATION_ID, 1 | SCHEMA_VERSION)) {
             return Err(IndexError::UnsupportedDatabase);
         }
-        Ok(Self { db, excluded: None })
+        Ok(Self {
+            db,
+            excluded: Vec::new(),
+            writable_wal: None,
+        })
     }
 
-    /// Omit the service's own state directory from subsequent updates.
+    /// Omit this directory alongside previous exclusions from subsequent updates.
     pub fn exclude_directory(&mut self, path: &Path) -> Result<(), IndexError> {
         let path = absolute_path(path)?;
         let resolved = fs::canonicalize(&path).map_err(|source| IndexError::Root {
@@ -226,7 +286,7 @@ impl Index {
             source,
         })?;
         let id = root_id(&resolved)?;
-        self.excluded = Some(ExcludedDirectory {
+        self.excluded.push(ExcludedDirectory {
             path,
             physical: resolved,
             id,
@@ -270,7 +330,10 @@ impl Index {
     pub fn contains_path(&self, path: &Path) -> Result<bool, IndexError> {
         Ok(self
             .db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE path=?1)")?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM entries
+                 WHERE findwiz_path_key(path)=findwiz_path_key(?1) AND path=?1)",
+            )?
             .query_row([path_bytes(path)], |row| row.get(0))?)
     }
 
@@ -292,7 +355,7 @@ impl Index {
     ) -> Result<RebuildReport, IndexError> {
         check_cancel(cancel)?;
         let (roots, mut configured) = normalized_roots(roots, cancel)?;
-        configured.ignore(self.excluded.as_ref());
+        configured.ignore(&self.excluded);
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -305,6 +368,7 @@ impl Index {
         live::complete_scan(&tx)?;
         check_cancel(cancel)?;
         tx.commit()?;
+        self.reclaim_wal();
         progress(report.entries);
         Ok(report)
     }
@@ -337,35 +401,24 @@ impl Index {
             }
             configured.paths.insert(path);
         }
-        configured.ignore(self.excluded.as_ref());
-        tx.execute(
-            "INSERT INTO name_search(name_search, rowid, search_key)
-             SELECT 'delete', id, search_key FROM entries WHERE root_id=?1",
-            [id],
-        )?;
-        tx.execute("DELETE FROM entries WHERE root_id=?1", [id])?;
+        configured.ignore(&self.excluded);
         let mut report = RebuildReport {
             roots: 1,
             ..Default::default()
         };
         let mut directories = 0;
-        {
-            let mut writer = EntryWriter::new(&tx)?;
-            scan_root(
-                &root,
-                &configured,
-                cancel,
-                &mut report,
-                &mut directories,
-                &mut |sample| insert_sample(&mut writer, id, sample),
-            )?;
-        }
-        tx.execute(
-            "UPDATE roots SET entry_count=?1 WHERE id=?2",
-            params![report.entries as i64, id],
+        wal::reconcile_root(
+            &tx,
+            (id, &root),
+            &configured,
+            cancel,
+            &mut report,
+            &mut directories,
+            &mut |_| Ok(()),
         )?;
         check_cancel(cancel)?;
         tx.commit()?;
+        self.reclaim_wal();
         Ok(report)
     }
 
@@ -397,8 +450,8 @@ impl Index {
                 let path = absolute_path(path)?;
                 if self
                     .excluded
-                    .as_ref()
-                    .is_some_and(|excluded| excluded.contains(&path))
+                    .iter()
+                    .any(|excluded| excluded.contains(&path))
                     || !seen.insert(path.clone())
                 {
                     continue;
@@ -479,6 +532,7 @@ impl Index {
         }
         check_cancel(cancel)?;
         tx.commit()?;
+        self.reclaim_wal();
         Ok(FileChanges::Applied { changed })
     }
 
@@ -705,20 +759,23 @@ struct ExistingEntry {
 }
 
 fn existing_entry(db: &Connection, path: &Path) -> rusqlite::Result<Option<ExistingEntry>> {
-    db.prepare_cached("SELECT id, root_id, search_key, kind FROM entries WHERE path=?1")?
-        .query_row([path_bytes(path)], |row| {
-            Ok(ExistingEntry {
-                id: row.get(0)?,
-                root_id: row.get(1)?,
-                key: row.get(2)?,
-                kind: read_kind(row, 3)?,
-            })
+    db.prepare_cached(
+        "SELECT id, root_id, search_key, kind FROM entries
+         WHERE findwiz_path_key(path)=findwiz_path_key(?1) AND path=?1",
+    )?
+    .query_row([path_bytes(path)], |row| {
+        Ok(ExistingEntry {
+            id: row.get(0)?,
+            root_id: row.get(1)?,
+            key: row.get(2)?,
+            kind: read_kind(row, 3)?,
         })
-        .optional()
+    })
+    .optional()
 }
 
 fn stored_roots(db: &Connection) -> rusqlite::Result<Vec<(i64, PathBuf)>> {
-    db.prepare("SELECT id, path FROM roots")?
+    db.prepare("SELECT id, path FROM roots ORDER BY id")?
         .query_map([], |row| Ok((row.get(0)?, read_path(row, 1)?)))?
         .collect()
 }
@@ -827,7 +884,7 @@ fn absolute_path(path: &Path) -> Result<PathBuf, IndexError> {
 struct ConfiguredRoots {
     paths: HashSet<PathBuf>,
     directories: HashSet<(u64, u64)>,
-    excluded: Option<ExcludedDirectory>,
+    excluded: Vec<ExcludedDirectory>,
     mounts: Mounts,
 }
 
@@ -853,15 +910,13 @@ impl ConfiguredRoots {
         Self {
             paths: HashSet::new(),
             directories: HashSet::new(),
-            excluded: None,
+            excluded: Vec::new(),
             mounts: Mounts::read(),
         }
     }
 
-    fn ignore(&mut self, excluded: Option<&ExcludedDirectory>) {
-        if let Some(excluded) = excluded {
-            self.excluded = Some(excluded.clone());
-        }
+    fn ignore(&mut self, excluded: &[ExcludedDirectory]) {
+        self.excluded = excluded.to_vec();
     }
 }
 
@@ -965,18 +1020,53 @@ fn rebuild_snapshot(
     cancel: &AtomicBool,
     visit: &mut dyn FnMut(ScanSample<'_>) -> Result<(), IndexError>,
 ) -> Result<RebuildReport, IndexError> {
-    reset_entries(db)?;
     let mut report = RebuildReport {
         roots: roots.len(),
         ..Default::default()
     };
     let mut directories = 0;
-    let mut writer = EntryWriter::new(db)?;
+    let previous = stored_roots(db)?;
+    let retained: Vec<_> = previous
+        .iter()
+        .filter(|(_, path)| roots.contains(path))
+        .collect();
+    // roots() returns settings order by rowid. The normal add/remove case
+    // preserves existing IDs. Reordering sources requires a fresh snapshot.
+    let reuse =
+        !retained.is_empty() && retained.iter().zip(roots).all(|((_, old), new)| old == new);
+    if !reuse {
+        reset_entries(db)?;
+    } else {
+        for (id, path) in &previous {
+            if !roots.contains(path) {
+                check_cancel(cancel)?;
+                db.execute(
+                    "INSERT INTO name_search(name_search, rowid, search_key)
+                     SELECT 'delete', id, search_key FROM entries WHERE root_id=?1",
+                    [id],
+                )?;
+                db.execute("DELETE FROM roots WHERE id=?1", [id])?;
+            }
+        }
+    }
     for root in roots {
         check_cancel(cancel)?;
+        if reuse && let Some((id, _)) = retained.iter().find(|(_, path)| path == root) {
+            wal::reconcile_root(
+                db,
+                (*id, root),
+                configured,
+                cancel,
+                &mut report,
+                &mut directories,
+                visit,
+            )?;
+            continue;
+        }
         db.execute("INSERT INTO roots(path) VALUES(?1)", [path_bytes(root)])?;
         let id = db.last_insert_rowid();
         let before = report.entries;
+        let mut writer = EntryWriter::new(db)?;
         scan_root(
             root,
             configured,
@@ -996,17 +1086,6 @@ fn rebuild_snapshot(
         )?;
     }
     Ok(report)
-}
-
-fn insert_sample(
-    writer: &mut EntryWriter<'_>,
-    id: i64,
-    sample: ScanSample<'_>,
-) -> Result<(), IndexError> {
-    if let Some((key, kind)) = sample.entry {
-        writer.insert(id, sample.path, key, kind)?;
-    }
-    Ok(())
 }
 
 struct EntryWriter<'db> {
@@ -1056,8 +1135,8 @@ fn scan_root(
     let id = directory_id(&metadata);
     if configured
         .excluded
-        .as_ref()
-        .is_some_and(|excluded| excluded.contains(path) || excluded.has_id(id))
+        .iter()
+        .any(|excluded| excluded.contains(path) || excluded.has_id(id))
     {
         return Ok(());
     }
@@ -1116,8 +1195,8 @@ impl Scan<'_> {
             || self
                 .configured
                 .excluded
-                .as_ref()
-                .is_some_and(|excluded| excluded.contains(path))
+                .iter()
+                .any(|excluded| excluded.contains(path))
         {
             return Ok(());
         }
@@ -1138,8 +1217,8 @@ impl Scan<'_> {
                     if self
                         .configured
                         .excluded
-                        .as_ref()
-                        .is_some_and(|excluded| excluded.has_id(id))
+                        .iter()
+                        .any(|excluded| excluded.has_id(id))
                     {
                         return Ok(());
                     }

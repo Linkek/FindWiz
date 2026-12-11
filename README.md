@@ -32,7 +32,7 @@ Download the script for your system and compare its hash with the release manife
 | Windows x64 | [install.ps1](https://github.com/Linkek/FindWiz/releases/latest/download/install.ps1) | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` |
 | macOS and Linux | [install.sh](https://github.com/Linkek/FindWiz/releases/latest/download/install.sh) | `sh ./install.sh` |
 
-To select a release, pass `-Version v0.2.0` on Windows or `--version v0.2.0` on macOS and Linux. On Windows, pass `-Interactive` to show the setup wizard.
+To select a release, pass `-Version v0.2.1` on Windows or `--version v0.2.1` on macOS and Linux. On Windows, pass `-Interactive` to show the setup wizard.
 
 On Linux, the shell installer adds a desktop launcher and installs both executables in `~/.local/bin`. On macOS, it installs the app in `~/Applications` and links the CLI in `~/.local/bin`.
 
@@ -58,6 +58,14 @@ Compare the downloaded file’s SHA-256 hash with the entry for that filename in
 The desktop app and CLI share a local index for your account. FindWiz records names and file locations without opening file contents. Saved sources load automatically when FindWiz opens. The indexer watches for changes while it runs and refreshes sources periodically when it cannot watch them. A rebuild keeps the existing results available while the new index is prepared.
 
 If a drive or share is offline, click the offline count in the footer to see which sources to reconnect. On macOS and Linux, enable **Keep the index updated after I sign in** in **Settings** to start indexing in the background when you sign in.
+
+### Choose where to store the index
+
+Under **Index storage** on the first-run screen or in **Settings**, choose **Choose index folder…**. Pick a writable local folder where you want FindWiz to keep the database. Choose **Start indexing** on first run or **Save storage** in Settings. If you also changed your search sources, choose **Save changes**. **Use default** selects the original per-user location.
+
+If you already have an index, FindWiz compacts it and verifies the new copy before switching to it. Your selected search sources carry over. The desktop app, background indexer, and CLI share the active index. FindWiz creates a `.findwiz-index` subfolder in a custom location. **Index storage** shows your selection and the space used by the index when available.
+
+If FindWiz cannot remove the previous index after a move, `findwiz-cli storage show` includes the path to the retained copy.
 
 ### Quick search on Windows
 
@@ -90,6 +98,9 @@ findwiz-cli status
 | `search <query> [--limit N]` | Print up to 100 matching paths by default. Put `--json` before `search` for structured output. |
 | `roots` or `roots suggested` | Show the current folders or suggested folders. |
 | `status` | Report the current index state. |
+| `storage show` | Show the active index folder and database path. |
+| `storage move <folder>` | Move the index to a local folder. Quote paths that contain spaces. |
+| `storage move --default` | Move the index back to the default per-user location. |
 | `rebuild` | Refresh the index using saved folders. |
 | `background` | Watch folders and update the index in the current terminal. |
 | `startup status`, `startup enable`, `startup disable` | Check or change whether the indexer starts when you sign in. |

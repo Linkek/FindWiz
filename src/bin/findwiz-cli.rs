@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use serde_json::{Value, json};
 
 use findwiz::index::{EntryKind, Index, RebuildReport};
-use findwiz::service::{self, ServiceError, Settings};
+use findwiz::service::{self, ServiceError};
 
 const HELP: &str = "FindWiz searches a local filename index.
 
@@ -18,6 +18,9 @@ Usage: findwiz-cli [--json] [--state-dir DIR] COMMAND
   search QUERY [--limit N]   Search the current index (default limit: 100)
   roots [suggested]          Show configured roots or suggested folders
   status                     Show counts and background-service state
+  storage show               Show where the index is stored
+  storage move DIR           Move the index to an existing folder
+  storage move --default     Move the index to its default location
   background                 Watch saved roots and refresh the index
   startup status             Check sign-in startup registration
   startup enable|disable     Register or unregister at sign-in
@@ -32,6 +35,7 @@ struct Options {
     state: Option<PathBuf>,
     limit: Option<usize>,
     args: Vec<OsString>,
+    default_storage: bool,
     help: bool,
     version: bool,
 }
@@ -115,6 +119,10 @@ fn parse(args: Vec<OsString>) -> Result<Options, ServiceError> {
                     options.limit = Some(limit);
                     continue;
                 }
+                Some("--default") => {
+                    options.default_storage = true;
+                    continue;
+                }
                 Some(flag) if flag.starts_with('-') => {
                     return Err(format!("Unknown option {flag}. See --help.").into());
                 }
@@ -147,6 +155,9 @@ fn run(options: &Options) -> Result<Option<Output>, ServiceError> {
     if options.limit.is_some() && command != "search" {
         return Err("--limit is only for search".into());
     }
+    if options.default_storage && !(command == "storage" && args == ["move"]) {
+        return Err("--default is only for storage move without a folder".into());
+    }
     if command == "startup" {
         return startup(options, args).map(Some);
     }
@@ -162,12 +173,10 @@ fn run(options: &Options) -> Result<Option<Output>, ServiceError> {
         "index" if !args.is_empty() => {
             let roots =
                 service::resolve_roots(&args.iter().map(PathBuf::from).collect::<Vec<_>>())?;
-            service::save_settings(
-                &dir,
-                &Settings {
-                    roots: roots.clone(),
-                },
-            )?;
+            let expected = service::load_settings(&dir)?;
+            let mut settings = expected.clone();
+            settings.roots.clone_from(&roots);
+            service::save_settings_if_current(&dir, &expected, &settings)?;
             report(service::refresh_once(&dir, &roots, &cancel)?)
         }
         "rebuild" if args.is_empty() => {
@@ -183,6 +192,7 @@ fn run(options: &Options) -> Result<Option<Output>, ServiceError> {
         "roots" if args.is_empty() => roots(&service::load_settings(&dir)?.roots),
         "roots" if args.len() == 1 && args[0] == "suggested" => roots(&service::suggested_roots()),
         "status" if args.is_empty() => status(&dir)?,
+        "storage" => storage(&dir, args, options.default_storage)?,
         "background" if args.is_empty() => {
             service::run_background(&dir, &cancel)?;
             return Ok(None);
@@ -209,7 +219,7 @@ fn roots(paths: &[PathBuf]) -> Output {
 
 fn status(dir: &Path) -> Result<Output, ServiceError> {
     let settings = service::load_settings(dir)?;
-    let db = service::db_path(dir);
+    let db = service::checked_db_path_for(dir, &settings)?;
     let (indexed_roots, entries) = if db.try_exists()? {
         let stats = Index::open_read_only(&db)?.stats()?;
         (stats.roots, stats.entries)
@@ -223,7 +233,7 @@ fn status(dir: &Path) -> Result<Output, ServiceError> {
             "indexed_roots": indexed_roots,
             "entries": entries,
             "background_running": running,
-            "database": path_json(&db),
+            "database": path_json(&service::db_path_for(dir, &settings)),
         }),
         text: format!(
             "{} configured roots · {indexed_roots} indexed roots · {entries} entries\nBackground index: {}",
@@ -231,6 +241,48 @@ fn status(dir: &Path) -> Result<Output, ServiceError> {
             if running { "running" } else { "stopped" },
         ),
     })
+}
+
+fn storage(dir: &Path, args: &[OsString], default_storage: bool) -> Result<Output, ServiceError> {
+    let destination = match args {
+        [action] if action == "show" => None,
+        [action, folder] if action == "move" => Some(Some(std::path::absolute(folder)?)),
+        [action] if action == "move" && default_storage => Some(None),
+        _ => return Err("Expected storage show, move DIR, or move --default.".into()),
+    };
+    let mut settings = service::load_settings(dir)?;
+    if let Some(destination) = destination {
+        let mut next = settings.clone();
+        next.index_directory = destination;
+        service::save_settings_if_current(dir, &settings, &next)?;
+        settings = service::load_settings(dir)?;
+    }
+    let database = service::db_path_for(dir, &settings);
+    let index_directory = database
+        .parent()
+        .ok_or("The index has no parent directory.")?;
+    let mut output = Output {
+        data: json!({
+            "index_directory": path_json(index_directory),
+            "database": path_json(&database),
+            "using_default": settings.index_directory.is_none(),
+        }),
+        text: format!(
+            "Index directory\n  {}\nDatabase\n  {}",
+            safe_text(&index_directory.to_string_lossy()),
+            safe_text(&database.to_string_lossy()),
+        ),
+    };
+    if let Some(retained) = service::retained_copy(dir)? {
+        output.data["retained_copy"] = path_json(&retained);
+        output
+            .text
+            .push_str("\nPrevious index copy retained at\n  ");
+        output
+            .text
+            .push_str(&safe_text(&retained.to_string_lossy()));
+    }
+    Ok(output)
 }
 
 fn report(report: RebuildReport) -> Output {
@@ -254,7 +306,7 @@ fn report(report: RebuildReport) -> Output {
 }
 
 fn search(dir: &Path, query: &str, limit: usize) -> Result<Output, ServiceError> {
-    let db = service::db_path(dir);
+    let db = service::configured_db_path(dir)?;
     let hits = if db.try_exists()? {
         Index::open_read_only(&db)?.search(query, limit)?
     } else {
@@ -402,8 +454,104 @@ mod tests {
     #[test]
     fn searching_an_empty_state_does_not_create_the_database() {
         let temp = tempfile::tempdir().unwrap();
-        let output = search(temp.path(), "sample", 3).unwrap();
+        let state = temp.path().join("not-created");
+        let output = search(&state, "sample", 3).unwrap();
         assert_eq!(output.data, json!({"results": []}));
-        assert!(!service::db_path(temp.path()).exists());
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn storage_show_reports_the_default_without_creating_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("not-created");
+        let output = storage(&state, &["show".into()], false).unwrap();
+        assert_eq!(
+            output.data,
+            json!({
+                "using_default": true,
+                "index_directory": path_json(&state),
+                "database": path_json(&state.join("index.sqlite3")),
+            })
+        );
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn storage_move_migrates_v1_and_preserves_the_location_when_indexing() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let files = temp.path().join("files");
+        let destination = temp.path().join("storage with spaces");
+        let sample = files.join("sample-note.txt");
+        std::fs::create_dir(&files).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(&sample, b"").unwrap();
+        let invoke = |args| {
+            run(&Options {
+                state: Some(state.clone()),
+                ..parse(args).unwrap()
+            })
+            .map(|output| output.unwrap().data)
+        };
+        invoke(vec!["index".into(), files.clone().into_os_string()]).unwrap();
+        let original = service::configured_db_path(&state).unwrap();
+        // Restore the V1 lookup schema so an accidental writable open would upgrade it.
+        rusqlite::Connection::open(&original)
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER unique_path_at_insert;
+                 DROP TRIGGER unique_path_at_update;
+                 DROP INDEX entries_by_path_key;
+                 CREATE UNIQUE INDEX entries_by_path ON entries(path);
+                 PRAGMA user_version=1;",
+            )
+            .unwrap();
+        let invalid = invoke(vec![
+            "storage".into(),
+            "move".into(),
+            sample.clone().into_os_string(),
+        ]);
+        assert!(invalid.is_err());
+        assert_eq!(service::configured_db_path(&state).unwrap(), original);
+        let schema_version = |path: &Path| {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
+                .unwrap()
+        };
+        assert_eq!(schema_version(&original), 1);
+
+        let moved = invoke(vec![
+            "storage".into(),
+            "move".into(),
+            destination.clone().into_os_string(),
+        ])
+        .unwrap();
+        let database = service::configured_db_path(&state).unwrap();
+        let reported = destination.join(".findwiz-index").join("index.sqlite3");
+        assert_eq!(moved["database"], path_json(&reported));
+        assert_eq!(
+            moved["index_directory"],
+            path_json(reported.parent().unwrap())
+        );
+        assert_eq!(moved["using_default"], false);
+        assert_eq!(database, reported.canonicalize().unwrap());
+        assert_eq!(schema_version(&database), 2);
+        assert!(!original.exists(), "move result {moved}");
+        let status = invoke(vec!["status".into()]).unwrap();
+        assert_eq!(status["database"], moved["database"]);
+        assert_eq!(status["roots"], 1);
+        assert_eq!(
+            invoke(vec!["search".into(), "sample-note".into()]).unwrap()["results"][0]["kind"],
+            "file"
+        );
+        invoke(vec!["index".into(), files.into_os_string()]).unwrap();
+        assert_eq!(service::configured_db_path(&state).unwrap(), database);
+        assert!(!original.exists());
+
+        let reset = invoke(vec!["storage".into(), "move".into(), "--default".into()]).unwrap();
+        assert_eq!(reset["database"], path_json(&state.join("index.sqlite3")));
+        assert_eq!(reset["using_default"], true);
+        assert!(!database.exists());
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "findwiz"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 default-run = "findwiz"
 description = "Fast local file name search"
@@ -20,7 +20,7 @@ required-features = ["desktop"]
 
 [dependencies]
 wiz-ui = { git = "https://github.com/Linkek/SpaceWiz.git", rev = "918ffb7f737a3e788b18ce93d40c816317c01794", optional = true }
-rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions", "hooks"] }
 cap-std = "4.0"
 cap-fs-ext = "4.0"
 caseless = "0.2"
