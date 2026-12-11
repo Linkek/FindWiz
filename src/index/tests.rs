@@ -242,6 +242,67 @@ fn read_only_open_does_not_create_and_deadline_is_enforced() {
 
 #[cfg(unix)]
 #[test]
+fn database_parent_alias_is_supported_without_following_a_linked_database_leaf() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (_temp, base) = fixture();
+    let state = base.join("private-state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = base.join("state-alias");
+    symlink(&state, &alias).unwrap();
+    let db = alias.join("index.sqlite");
+    let mut index = Index::open(&db).unwrap();
+    index.exclude_directory(&alias).unwrap();
+    assert_eq!(
+        Index::open_read_only(&db).unwrap().stats().unwrap().entries,
+        0
+    );
+    let leaf = alias.join("linked.sqlite");
+    symlink(state.join("index.sqlite"), &leaf).unwrap();
+    assert!(matches!(
+        Index::open(&leaf),
+        Err(IndexError::DatabasePath { .. })
+    ));
+    assert!(matches!(
+        Index::open_read_only(&leaf),
+        Err(IndexError::DatabasePath { .. })
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_selected_root_resolves_parent_alias_and_rejects_leaf_link() {
+    use std::os::unix::fs::symlink;
+
+    let (_temp, base) = fixture();
+    let physical = base.join("physical");
+    let files = physical.join("files");
+    fs::create_dir_all(&files).unwrap();
+    file(files.join("macos-proof.txt"));
+    let alias = base.join("alias");
+    symlink(&physical, &alias).unwrap();
+    let mut index = Index::open(&base.join("index.sqlite")).unwrap();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        index
+            .rebuild(&[alias.join("files")], &cancel)
+            .unwrap()
+            .entries,
+        1
+    );
+    assert_eq!(
+        index.search("macos-proof", 10).unwrap()[0].path,
+        files.join("macos-proof.txt")
+    );
+    assert!(matches!(
+        index.rebuild(&[alias], &cancel),
+        Err(IndexError::Root { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
 fn unix_links_are_not_followed() {
     use std::os::unix::fs::symlink;
 

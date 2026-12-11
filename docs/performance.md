@@ -2,17 +2,17 @@
 
 ## Windows CLI results
 
-FindWiz 0.1.0 and ripgrep 15.2.0 ran on Windows 11 Pro build 26200 with a Ryzen 5 3600, 32 GiB of RAM and an NVMe NTFS volume. FindWiz indexed 100,000 empty files and 500 folders in 1.47 seconds and used 45.0 MiB of local state. The times below are wall-clock milliseconds. Each search starts a fresh process.
+FindWiz 0.1.0 and ripgrep 15.2.0 ran on Windows 11 Pro build 26200 with a Ryzen 5 3600, 32 GiB of RAM and an NVMe NTFS volume. FindWiz indexed 100,000 empty files and 500 folders in 1.32 seconds and used 45.0 MiB of local state. The times below are wall-clock milliseconds. Each search starts a fresh process.
 
 | Workload | Matches | FindWiz first pass | Ripgrep first pass | FindWiz warm median | Ripgrep warm median |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Absent substring | 0 | 25.1 | 80.7 | 15.1 | 77.5 |
-| Unique substring | 1 | 22.0 | 83.2 | 17.7 | 82.0 |
-| Sparse substring | 100 | 24.8 | 79.5 | 20.0 | 78.6 |
-| Common substring | 1,000 | 49.2 | 80.1 | 28.0 | 77.9 |
-| Two-character substring | 1 | 36.6 | 80.9 | 29.1 | 74.6 |
+| Absent substring | 0 | 16.2 | 77.2 | 14.9 | 77.7 |
+| Unique substring | 1 | 15.2 | 73.3 | 15.5 | 74.5 |
+| Sparse substring | 100 | 17.2 | 70.8 | 16.9 | 73.6 |
+| Common substring | 1,000 | 24.8 | 75.1 | 23.4 | 75.3 |
+| Two-character substring | 1 | 40.1 | 72.5 | 41.2 | 75.3 |
 
-The separate watcher check on Windows found a creation, rename and deletion after 356 ms in a small fixture. That check uses the background process and polls the CLI for the completed update.
+The separate watcher check found a creation, rename and deletion after 367 ms on Windows and 312 ms on Ubuntu 24.04 under WSL. The Linux fixture ran on tmpfs. The check uses a small fixture and polls the CLI for the completed update.
 
 ## Reproduce the CLI comparison
 
@@ -28,9 +28,9 @@ Use `--fixture-parent` to select an existing directory on the filesystem you wan
 ## What the comparison measures
 
 - The benchmark generates 100,000 ASCII filenames across 500 folders. Each product returns all matching file paths. The script validates every result against the generated filenames outside the timer.
-- FindWiz builds a persistent index once. Each timed invocation launches the CLI, opens that index, searches for a literal substring in the basename, serializes the results as JSON and returns them through stdout. The build time and state size are recorded separately.
+- FindWiz builds a persistent index once. Each timed invocation launches the CLI, opens that index, searches for a literal substring in the basename, serializes the results as JSON and returns them through stdout. Its limit is one above the expected match count so the search has to exhaust the query or reveal an extra result. The build time and state size are recorded separately.
 - Ripgrep enumerates matching files using `rg --files --hidden --no-ignore --null --iglob '*query*'`. The case-insensitive glob matches the basename, and ripgrep writes NUL-delimited paths. It walks the filesystem for every query. The names and queries are ASCII to keep case matching equivalent. Ripgrep reports files and the fixture contains no matching directory names.
-- The timer includes launching and waiting for every subprocess and capturing its output. The first pass follows fixture creation and the FindWiz index build. Warm medians use a new set of processes for each of seven repetitions with the two products alternating order. Filesystem caches are left in their operating system state throughout, including during the first pass.
+- The timer includes launching and waiting for every subprocess and capturing its output. The first pass follows fixture creation and the FindWiz index build. Warm medians use a new set of processes for each of seven repetitions with the two products alternating order. The operating system manages its filesystem caches throughout the run, including during the first pass.
 
 The comparison represents repeated command-line searches on one fixture. Results depend on filesystem, directory shape, cache state, commonness of the search text, process start time and output size. Other persistent filename indexes, desktop keystroke latency, physical cold-cache runs and file-content search are outside its scope.
 

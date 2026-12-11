@@ -163,10 +163,20 @@ mod platform {
 
     #[cfg(not(target_os = "macos"))]
     fn registration(executable: &str) -> String {
-        // Exec applies string escapes first, then argument quoting, then field
-        // code expansion. Escape for all three layers before writing the file.
+        // Keep the command fixed for launchers that validate it before
+        // expanding %% in the arguments. The fixed script receives the
+        // executable path and flag as positional arguments.
+        let command = desktop_argument(r#"exec "$@""#);
+        let executable = desktop_argument(executable);
+        format!(
+            "[Desktop Entry]\nType=Application\nName=FindWiz background index\nExec=/bin/sh -c {command} findwiz {executable} {BACKGROUND}\nTerminal=false\n"
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn desktop_argument(argument: &str) -> String {
         let mut quoted = String::new();
-        for character in executable.chars() {
+        for character in argument.chars() {
             match character {
                 '"' | '`' | '$' | '\\' => {
                     quoted.push('\\');
@@ -177,16 +187,16 @@ mod platform {
             }
         }
         let escaped = quoted.replace('\\', "\\\\");
-        format!(
-            "[Desktop Entry]\nType=Application\nName=FindWiz background index\nExec=\"{escaped}\" {BACKGROUND}\nTerminal=false\n"
-        )
+        format!("\"{escaped}\"")
     }
 
     #[cfg(all(test, not(target_os = "macos")))]
     #[test]
     fn desktop_entry_quotes_before_field_code_expansion() {
-        let desktop = registration("/home/Å Name/Files$100%/findwiz");
-        assert!(desktop.contains(r#"Exec="/home/Å Name/Files\\$100%%/findwiz" --background"#));
+        let desktop = registration("/home/Å Name/Files=$100%/findwiz");
+        assert!(desktop.contains("Exec=/bin/sh -c "));
+        assert!(desktop.contains(r#" findwiz "/home/Å Name/Files=\\$100%%/findwiz" --background"#));
+        assert_eq!(desktop_argument(r#"exec "$@""#), r#""exec \\"\\$@\\"""#);
     }
 
     #[cfg(all(test, target_os = "macos"))]

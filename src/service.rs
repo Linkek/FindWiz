@@ -18,7 +18,7 @@ use notify::event::ModifyKind;
 use notify::{Config, EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
-use crate::index::{FileChanges, Index, RebuildReport};
+use crate::index::{FileChanges, Index, RebuildReport, normalize_root};
 
 pub use startup::{login_state, set_login_startup};
 
@@ -312,7 +312,10 @@ fn start_watcher(
     }
     let watched: Vec<_> = roots
         .iter()
-        .map(|root| (root.clone(), watch_key(root)))
+        .map(|root| {
+            let physical = normalize_root(root).unwrap_or_else(|_| root.clone());
+            (root.clone(), watch_key(&physical))
+        })
         .collect();
     let pending = Arc::clone(pending);
     let changed = changed.clone();
@@ -339,8 +342,9 @@ fn watch_roots(watcher: &mut notify::RecommendedWatcher, roots: &[PathBuf]) -> V
     roots
         .iter()
         .filter_map(|root| {
+            let physical = normalize_root(root).unwrap_or_else(|_| root.clone());
             watcher
-                .watch(root, RecursiveMode::Recursive)
+                .watch(&physical, RecursiveMode::Recursive)
                 .err()
                 .map(|error| {
                     eprintln!("FindWiz could not watch {}: {error}", root.display());

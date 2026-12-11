@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,6 +50,7 @@ const SCHEMA: &str = "
 #[derive(Debug)]
 pub enum IndexError {
     Database(rusqlite::Error),
+    DatabasePath { path: PathBuf, source: io::Error },
     UnsupportedDatabase,
     Root { path: PathBuf, source: io::Error },
     UnknownRoot(PathBuf),
@@ -60,6 +62,13 @@ impl fmt::Display for IndexError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Database(error) => write!(out, "Search database: {error}"),
+            Self::DatabasePath { path, source } => {
+                write!(
+                    out,
+                    "Unable to open search database {}: {source}",
+                    path.display()
+                )
+            }
             Self::UnsupportedDatabase => {
                 write!(out, "This database is not a supported FindWiz index")
             }
@@ -77,6 +86,7 @@ impl Error for IndexError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Database(error) => Some(error),
+            Self::DatabasePath { source, .. } => Some(source),
             Self::Root { source, .. } => Some(source),
             _ => None,
         }
@@ -147,7 +157,7 @@ impl Index {
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let mut db = Connection::open_with_flags(path, flags)?;
+        let mut db = Connection::open_with_flags(database_path(path)?, flags)?;
         db.busy_timeout(Duration::from_secs(3))?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "trusted_schema", false)?;
@@ -184,7 +194,7 @@ impl Index {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let db = Connection::open_with_flags(path, flags)?;
+        let db = Connection::open_with_flags(database_path(path)?, flags)?;
         db.busy_timeout(Duration::from_millis(15))?;
         db.pragma_update(None, "trusted_schema", false)?;
         if database_version(&db)? != (APPLICATION_ID, SCHEMA_VERSION) {
@@ -195,9 +205,13 @@ impl Index {
 
     /// Omit the service's own state directory from subsequent updates.
     pub fn exclude_directory(&mut self, path: &Path) -> Result<(), IndexError> {
-        let path = normalize_root(path)?;
-        let id = root_id(&path)?;
-        self.excluded = Some(ExcludedDirectory { path, id });
+        let path = absolute_path(path)?;
+        let resolved = fs::canonicalize(&path).map_err(|source| IndexError::Root {
+            path: path.clone(),
+            source,
+        })?;
+        let id = root_id(&resolved)?;
+        self.excluded = Some(ExcludedDirectory { path: resolved, id });
         Ok(())
     }
 
@@ -373,7 +387,7 @@ impl Index {
             let mut writer = EntryWriter::new(&tx)?;
             for path in paths {
                 check_cancel(cancel)?;
-                let path = normalize_root(path)?;
+                let path = absolute_path(path)?;
                 if self
                     .excluded
                     .as_ref()
@@ -606,6 +620,46 @@ fn database_version(db: &Connection) -> rusqlite::Result<(i32, i32)> {
     )
 }
 
+fn database_path(path: &Path) -> Result<PathBuf, IndexError> {
+    if path == Path::new(":memory:") {
+        return Ok(path.to_path_buf());
+    }
+    let error = |source| IndexError::DatabasePath {
+        path: path.to_path_buf(),
+        source,
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| error(io::Error::other("Expected a database file path")))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // macOS exposes /var through /private/var. Resolve the trusted state
+    // directory, leaving the database leaf for the no-follow open below.
+    let resolved = fs::canonicalize(parent).map_err(error)?.join(name);
+    match fs::symlink_metadata(&resolved) {
+        Ok(metadata) if !regular_database_file(&metadata) => Err(error(io::Error::other(
+            "Expected a regular database file, without links",
+        ))),
+        Ok(_) => Ok(resolved),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(resolved),
+        Err(source) => Err(error(source)),
+    }
+}
+
+fn regular_database_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
+}
+
 fn read_hit(row: &Row<'_>, column: usize) -> rusqlite::Result<SearchHit> {
     let path = read_path(row, column)?;
     let kind = read_kind(row, column + 1)?;
@@ -700,7 +754,22 @@ fn prefix_end(needle: &str) -> Option<String> {
     None
 }
 
-fn normalize_root(path: &Path) -> Result<PathBuf, IndexError> {
+pub(crate) fn normalize_root(path: &Path) -> Result<PathBuf, IndexError> {
+    let path = absolute_path(path)?;
+    #[cfg(target_os = "macos")]
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        // A user-selected folder may be below a standard OS alias such as
+        // /var. Keep the final component for the capability no-follow open.
+        let parent = fs::canonicalize(parent).map_err(|source| IndexError::Root {
+            path: path.clone(),
+            source,
+        })?;
+        return Ok(parent.join(name));
+    }
+    Ok(path)
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf, IndexError> {
     let error = |source| IndexError::Root {
         path: path.to_path_buf(),
         source,

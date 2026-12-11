@@ -300,7 +300,7 @@ def benchmark(cli, rg, workspace, count, repeats):
             def measure_findwiz():
                 # Time through the end of stdout capture. Parse and compare outside the timer.
                 invocation = [cli, "--state-dir", state_dir, "--json", "search", query,
-                              "--limit", str(max(1, len(expected)))]
+                              "--limit", str(len(expected) + 1)]
                 elapsed, output = timed(run, invocation)
                 check_hits(actual_hits(json.loads(output)["results"]), expected, f"FindWiz {query}")
                 all_samples[query]["findwiz"].append(elapsed)
