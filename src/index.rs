@@ -211,7 +211,11 @@ impl Index {
             source,
         })?;
         let id = root_id(&resolved)?;
-        self.excluded = Some(ExcludedDirectory { path: resolved, id });
+        self.excluded = Some(ExcludedDirectory {
+            path,
+            physical: resolved,
+            id,
+        });
         Ok(())
     }
 
@@ -391,7 +395,7 @@ impl Index {
                 if self
                     .excluded
                     .as_ref()
-                    .is_some_and(|excluded| path.starts_with(&excluded.path))
+                    .is_some_and(|excluded| excluded.contains(&path))
                     || !seen.insert(path.clone())
                 {
                     continue;
@@ -803,16 +807,24 @@ struct ConfiguredRoots {
 #[derive(Clone)]
 struct ExcludedDirectory {
     path: PathBuf,
+    physical: PathBuf,
     id: (u64, u64),
+}
+
+impl ExcludedDirectory {
+    fn contains(&self, path: &Path) -> bool {
+        path.starts_with(&self.path) || path.starts_with(&self.physical)
+    }
+
+    fn has_id(&self, id: (u64, u64)) -> bool {
+        id.1 != 0 && id == self.id
+    }
 }
 
 impl ConfiguredRoots {
     fn ignore(&mut self, excluded: Option<&ExcludedDirectory>) {
         if let Some(excluded) = excluded {
             self.excluded = Some(excluded.clone());
-            if excluded.id.1 != 0 {
-                self.directories.insert(excluded.id);
-            }
         }
     }
 }
@@ -917,9 +929,11 @@ fn scan_root(
     let root = open_root(path).map_err(error)?;
     let metadata = root.dir_metadata().map_err(error)?;
     let id = directory_id(&metadata);
-    if configured.excluded.as_ref().is_some_and(|excluded| {
-        path.starts_with(&excluded.path) || (id.1 != 0 && id == excluded.id)
-    }) {
+    if configured
+        .excluded
+        .as_ref()
+        .is_some_and(|excluded| excluded.contains(path) || excluded.has_id(id))
+    {
         return Ok(());
     }
     let entries = root.entries().map_err(error)?;
@@ -972,7 +986,7 @@ impl Scan<'_, '_> {
             .configured
             .excluded
             .as_ref()
-            .is_some_and(|excluded| *path == excluded.path)
+            .is_some_and(|excluded| excluded.contains(path))
         {
             return Ok(());
         }
@@ -983,6 +997,33 @@ impl Scan<'_, '_> {
                 return Ok(());
             }
         };
+        let child = if kind == EntryKind::Directory {
+            match open_child(dir, name, ancestors) {
+                Ok((child, id)) => {
+                    if self
+                        .configured
+                        .excluded
+                        .as_ref()
+                        .is_some_and(|excluded| excluded.has_id(id))
+                    {
+                        return Ok(());
+                    }
+                    if self.configured.paths.contains(path)
+                        || self.configured.directories.contains(&id)
+                    {
+                        None
+                    } else {
+                        Some((child, id))
+                    }
+                }
+                Err(error) => {
+                    self.report.issue(path, error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let key = search_key(&name.to_string_lossy());
         self.writer.insert(self.root_id, path, &key, kind)?;
         self.report.entries += 1;
@@ -990,41 +1031,37 @@ impl Scan<'_, '_> {
             (self.progress)(self.report.entries);
         }
 
-        if kind != EntryKind::Directory || self.configured.paths.contains(path) {
+        let Some((child, id)) = child else {
             return Ok(());
-        }
-        let open = || {
-            if ancestors.len() == MAX_DEPTH {
-                return Err(io::Error::other("Directory nesting limit reached"));
-            }
-            let child = dir.open_dir_nofollow(name)?;
-            let metadata = child.dir_metadata()?;
-            let id = directory_id(&metadata);
-            if is_reparse_point(&metadata) || (id.1 != 0 && ancestors.contains(&id)) {
-                return Err(io::Error::other(
-                    "Directory is a reparse point or an ancestor alias",
-                ));
-            }
-            if id.1 != 0 && self.configured.directories.contains(&id) {
-                return Ok(None);
-            }
-            let entries = child.entries()?;
-            Ok(Some((child, id, entries)))
         };
-        match open() {
-            Ok(Some((child, id, entries))) => {
+        match child.entries() {
+            Ok(entries) => {
                 ancestors.push(id);
                 let result = self.walk(&child, entries, path, ancestors);
                 ancestors.pop();
                 result
             }
-            Ok(None) => Ok(()),
             Err(error) => {
                 self.report.issue(path, error);
                 Ok(())
             }
         }
     }
+}
+
+fn open_child(dir: &Dir, name: &OsStr, ancestors: &[(u64, u64)]) -> io::Result<(Dir, (u64, u64))> {
+    if ancestors.len() == MAX_DEPTH {
+        return Err(io::Error::other("Directory nesting limit reached"));
+    }
+    let child = dir.open_dir_nofollow(name)?;
+    let metadata = child.dir_metadata()?;
+    let id = directory_id(&metadata);
+    if is_reparse_point(&metadata) || (id.1 != 0 && ancestors.contains(&id)) {
+        return Err(io::Error::other(
+            "Directory is a reparse point or an ancestor alias",
+        ));
+    }
+    Ok((child, id))
 }
 
 fn directory_id(metadata: &Metadata) -> (u64, u64) {

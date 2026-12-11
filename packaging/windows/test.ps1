@@ -11,6 +11,8 @@ $smoke = Join-Path $PSScriptRoot '../test-cli.py'
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs/FindWiz'
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'FindWiz.lnk'
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+$runKey = 'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run'
+$appId = 'io.github.linkek.findwiz'
 $scratch = [IO.Directory]::CreateTempSubdirectory('findwiz-package-')
 $installed = $false
 
@@ -34,11 +36,18 @@ function Assert-PackagedCli([string] $Directory) {
     }
 }
 
+function Get-StartupState([string] $Action) {
+    $result = & (Join-Path $installDir 'findwiz-cli.exe') --json startup $Action
+    if ($LASTEXITCODE -ne 0) { throw "Packaged CLI startup $Action failed." }
+    return ($result | ConvertFrom-Json).enabled
+}
+
 try {
     Expand-Archive -LiteralPath (Join-Path $out 'findwiz-windows-x64-portable.zip') -DestinationPath $scratch
     Assert-PackagedCli $scratch
     if ($PortableOnly) { return }
-    if ((Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $shortcut)) {
+    if ((Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $shortcut) -or
+        ($null -ne [Microsoft.Win32.Registry]::GetValue($runKey, $appId, $null))) {
         throw 'Run the installation smoke test in a disposable profile with no FindWiz installation.'
     }
 
@@ -60,6 +69,20 @@ try {
         }
     }
     Write-Output 'Installed and reinstalled the current-user setup, Start menu link, and CLI PATH entry.'
+
+    if ((Get-StartupState status) -or -not (Get-StartupState enable) -or -not (Get-StartupState status)) {
+        throw 'Enabling FindWiz sign-in startup must register it for the current user.'
+    }
+    $expectedCommand = '"' + (Join-Path $installDir 'findwiz.exe') + '" --background'
+    if ([Microsoft.Win32.Registry]::GetValue($runKey, $appId, $null) -ne $expectedCommand) {
+        throw 'The Windows startup entry must launch the installed FindWiz in background mode.'
+    }
+    if ((Get-StartupState disable) -or (Get-StartupState status) -or
+        ($null -ne [Microsoft.Win32.Registry]::GetValue($runKey, $appId, $null))) {
+        throw 'Disabling FindWiz sign-in startup must remove its current-user entry.'
+    }
+    if (-not (Get-StartupState enable)) { throw 'Could not restore the startup entry for the uninstall test.' }
+    Write-Output 'Verified installed CLI registration and removal of the current-user startup entry.'
 } finally {
     if ($installed) {
         $uninstaller = Join-Path $installDir 'unins000.exe'
@@ -68,8 +91,9 @@ try {
             if ($removed.ExitCode -ne 0) { throw "Uninstaller exited with status $($removed.ExitCode)." }
             if ((Test-Path -LiteralPath (Join-Path $installDir 'findwiz.exe')) -or
                 (Test-Path -LiteralPath $shortcut) -or
+                ($null -ne [Microsoft.Win32.Registry]::GetValue($runKey, $appId, $null)) -or
                 ([Environment]::GetEnvironmentVariable('Path', 'User') -ne $userPath)) {
-                throw 'Uninstall must remove FindWiz, the Start menu link, and only its PATH entry.'
+                throw 'Uninstall must remove FindWiz, its Start menu and startup entries, and only its PATH entry.'
             }
         }
     }

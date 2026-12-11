@@ -379,6 +379,26 @@ fn windows_root_alias_is_deduplicated_and_case_change_reconciles() {
     assert_eq!(index.search("exact-name.txt", 10).unwrap()[0].path, lower);
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_state_directory_identity_omits_its_own_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let state = root.join("PrivateCache");
+    let alias = root.join("PRIVATECACHE");
+    fs::create_dir_all(&state).unwrap();
+    file(root.join("keep.txt"));
+    if !alias.is_dir() {
+        return;
+    }
+    let mut index = Index::open(&alias.join("index.sqlite")).unwrap();
+    index.exclude_directory(&alias).unwrap();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(index.rebuild(&[root], &cancel).unwrap().entries, 1);
+    assert!(index.search("privatecache", 10).unwrap().is_empty());
+    assert!(index.search("sqlite", 10).unwrap().is_empty());
+}
+
 #[test]
 #[ignore = "synthetic release-profile index benchmark"]
 fn benchmark_persistent_search_and_file_deltas() {

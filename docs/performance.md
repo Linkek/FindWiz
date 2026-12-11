@@ -2,7 +2,9 @@
 
 ## Windows CLI results
 
-FindWiz 0.1.0 and ripgrep 15.2.0 ran on Windows 11 Pro build 26200 with a Ryzen 5 3600, 32 GiB of RAM and an NVMe NTFS volume. FindWiz indexed 100,000 empty files and 500 folders in 1.32 seconds and used 45.0 MiB of local state. The times below are wall-clock milliseconds. Each search starts a fresh process.
+FindWiz 0.1.0 and ripgrep 15.2.0 ran on Windows 11 Pro build 26200 with a Ryzen 5 3600, 32 GiB of RAM and an NVMe NTFS volume. Each search starts a fresh process. Times are wall-clock milliseconds.
+
+In the lighter-load run, FindWiz indexed 100,000 empty files and 500 folders in 1.32 seconds and used 45.0 MiB of local state. This run preceded the final database-path and state-directory fixes.
 
 | Workload | Matches | FindWiz first pass | Ripgrep first pass | FindWiz warm median | Ripgrep warm median |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -12,7 +14,17 @@ FindWiz 0.1.0 and ripgrep 15.2.0 ran on Windows 11 Pro build 26200 with a Ryzen 
 | Common substring | 1,000 | 24.8 | 75.1 | 23.4 | 75.3 |
 | Two-character substring | 1 | 40.1 | 72.5 | 41.2 | 75.3 |
 
-The separate watcher check found a creation, rename and deletion after 367 ms on Windows and 312 ms on Ubuntu 24.04 under WSL. The Linux fixture ran on tmpfs. The check uses a small fixture and polls the CLI for the completed update.
+The final-source run had multiple background builds competing for host resources. Fixture creation took 92.9 seconds, compared with 24.0 seconds in the lighter-load run. FindWiz took 6.59 seconds to index the fixture and used 45.0 MiB of local state.
+
+| Workload | Matches | FindWiz first pass | Ripgrep first pass | FindWiz warm median | Ripgrep warm median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Absent substring | 0 | 345.4 | 813.1 | 103.6 | 262.3 |
+| Unique substring | 1 | 257.7 | 247.6 | 112.1 | 244.0 |
+| Sparse substring | 100 | 122.4 | 230.1 | 86.9 | 362.8 |
+| Common substring | 1,000 | 109.0 | 445.6 | 104.6 | 389.0 |
+| Two-character substring | 1 | 243.8 | 457.4 | 182.1 | 297.2 |
+
+The separate watcher check found a creation, rename and deletion after 367 ms in the lighter-load Windows run, 533 ms on the final Windows source under load, and 312 ms on Ubuntu 24.04 under WSL. The Linux fixture ran on tmpfs. The check uses a small fixture and polls the CLI for the completed update.
 
 ## Reproduce the CLI comparison
 

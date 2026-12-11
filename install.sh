@@ -117,4 +117,4 @@ case "$asset" in
         printf 'FindWiz is available at %s.\n' "$app"
         ;;
 esac
-printf 'Run %s/findwiz-cli --help, or add %s to PATH.\n' "$bin" "$bin"
+printf '%s\n' 'Run "$HOME/.local/bin/findwiz-cli" --help, or add "$HOME/.local/bin" to PATH.'
