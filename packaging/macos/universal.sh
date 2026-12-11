@@ -108,7 +108,7 @@ mounted_app="$verified/$bundle"
 cmp "$app/Contents/Info.plist" "$mounted_app/Contents/Info.plist"
 diff -qr "$resources" "$mounted_app/Contents/Resources"
 for binary in "$product" "$cli"; do
-    lipo -verify_arch x86_64 arm64 "$mounted_app/Contents/MacOS/$binary"
+    lipo "$mounted_app/Contents/MacOS/$binary" -verify_arch x86_64 arm64
 done
 cli_path="$mounted_app/Contents/MacOS/$cli"
 codesign --verify --all-architectures --deep --strict "$mounted_app"
