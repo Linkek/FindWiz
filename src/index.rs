@@ -21,7 +21,7 @@ use unicode_normalization::UnicodeNormalization;
 
 const APPLICATION_ID: i32 = 0x4649_4e44;
 const SCHEMA_VERSION: i32 = 1;
-const SEARCH_BATCH: i64 = 512;
+const SEARCH_BATCH: i64 = 8192;
 const MAX_ISSUES: usize = 32;
 const MAX_DEPTH: usize = 128;
 
@@ -545,33 +545,51 @@ fn search_short(
     cancel: &AtomicBool,
     hits: &mut Vec<SearchHit>,
 ) -> Result<(), IndexError> {
-    let mut batch = db.prepare_cached(
-        "SELECT id, path, kind, search_key FROM entries WHERE id>?1 ORDER BY id LIMIT ?2",
+    let order_key = |row: &Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
+    let last = db
+        .prepare_cached(
+            "SELECT search_key, id FROM entries ORDER BY search_key DESC, id DESC LIMIT 1",
+        )?
+        .query_row([], order_key)
+        .optional()?;
+    let Some(last) = last else { return Ok(()) };
+    let mut boundary = db.prepare_cached(
+        "SELECT search_key, id FROM entries WHERE (search_key, id)>(?1, ?2)
+         ORDER BY search_key, id LIMIT 1 OFFSET ?3",
     )?;
-    let mut after = 0;
+    // Both the window bound and the substring test use the covering name
+    // index. Only actual hits need a lookup of the native path in entries.
+    let mut batch = db.prepare_cached(
+        "WITH hits AS MATERIALIZED (
+            SELECT id FROM entries WHERE (search_key, id)>(?1, ?2)
+              AND (search_key, id)<=(?3, ?4) AND instr(search_key, ?5)>1
+            ORDER BY search_key, id LIMIT ?6
+         )
+         SELECT e.path, e.kind FROM hits CROSS JOIN entries e ON e.id=hits.id",
+    )?;
+    let mut after = (String::new(), 0);
     while hits.len() < limit {
         check_cancel(cancel)?;
-        let previous = after;
-        let mut rows = batch.query(params![after, SEARCH_BATCH])?;
+        let next = boundary
+            .query_row(params![after.0, after.1, SEARCH_BATCH - 1], order_key)
+            .optional()?;
+        let through = next.as_ref().unwrap_or(&last);
+        let mut rows = batch.query(params![
+            after.0,
+            after.1,
+            through.0,
+            through.1,
+            needle,
+            db_limit(limit - hits.len())
+        ])?;
         while let Some(row) = rows.next()? {
-            after = row.get::<_, i64>(0)?;
-            let name = row.get_ref(3)?.as_str().map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    3,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?;
-            if name.find(needle).is_some_and(|offset| offset > 0) {
-                hits.push(read_hit(row, 1)?);
-                if hits.len() == limit {
-                    return Ok(());
-                }
-            }
+            check_cancel(cancel)?;
+            hits.push(read_hit(row, 0)?);
         }
-        if after == previous {
+        if *through == last {
             break;
         }
+        after = next.unwrap();
     }
     Ok(())
 }

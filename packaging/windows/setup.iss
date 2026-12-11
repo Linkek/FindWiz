@@ -103,9 +103,11 @@ begin
   if OriginalPathAbsent and
     not RegWriteDWordValue(HKCU, InstallKey, PathAbsentName, 1) then
     RaiseException('Could not record that the original user PATH was absent.');
-  if not RegWriteStringValue(HKCU, InstallKey, PathEntryName, AppDir) then
+  if not RegWriteStringValue(HKCU, InstallKey, PathEntryName, AppDir) then begin
+    RegDeleteValue(HKCU, InstallKey, PathAbsentName);
     RaiseException('Could not record the FindWiz user PATH entry.');
-  if not RegWriteExpandStringValue(HKCU, EnvKey, 'Path', UserPath + AppDir) then begin
+  end;
+  if not RegWriteStringValue(HKCU, EnvKey, 'Path', UserPath + AppDir) then begin
     RegDeleteValue(HKCU, InstallKey, PathEntryName);
     RegDeleteValue(HKCU, InstallKey, PathAbsentName);
     RaiseException('Could not add FindWiz to the user PATH.');
@@ -130,7 +132,7 @@ begin
       if (UserPath = '') and RegValueExists(HKCU, InstallKey, PathAbsentName) then begin
         if not RegDeleteValue(HKCU, EnvKey, 'Path') then
           RaiseException('Could not restore the original user environment.');
-      end else if not RegWriteExpandStringValue(HKCU, EnvKey, 'Path', UserPath) then
+      end else if not RegWriteStringValue(HKCU, EnvKey, 'Path', UserPath) then
         RaiseException('Could not remove FindWiz from the user PATH.');
     end;
   end;
@@ -140,10 +142,15 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExistingPath: String;
 begin
   Result := '';
   if Pos(';', ExpandConstant('{app}')) > 0 then
-    Result := 'Install FindWiz in a folder whose path does not contain a semicolon.';
+    Result := 'Install FindWiz in a folder whose path does not contain a semicolon.'
+  else if RegValueExists(HKCU, EnvKey, 'Path') and
+    not RegQueryStringValue(HKCU, EnvKey, 'Path', ExistingPath) then
+    Result := 'The existing user PATH is not a readable string.';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

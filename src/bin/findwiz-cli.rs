@@ -309,11 +309,10 @@ fn startup(options: &Options, args: &[OsString]) -> Result<Output, ServiceError>
                 && std::env::var_os("FINDWIZ_STATE_DIR").is_none() =>
         {
             let cli = std::env::current_exe()?;
+            #[cfg(unix)]
+            let cli = cli.canonicalize()?;
             let filename = format!("findwiz{}", std::env::consts::EXE_SUFFIX);
-            let mut gui = cli.with_file_name(&filename);
-            if !gui.is_file() {
-                gui = cli.canonicalize()?.with_file_name(filename);
-            }
+            let gui = cli.with_file_name(filename);
             service::set_login_startup(true, &gui)?;
         }
         [arg]

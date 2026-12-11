@@ -26,7 +26,6 @@ pub type ServiceError = Box<dyn Error + Send + Sync>;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const UNWATCHED_INTERVAL: Duration = Duration::from_secs(15 * 60);
-const RECENT_REBUILD: Duration = Duration::from_secs(5 * 60);
 const WATCH_DELAY: Duration = Duration::from_millis(300);
 const SETTINGS_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -208,32 +207,7 @@ pub fn refresh_once(
     let _lock = lock_writer(dir)?;
     let mut index = Index::open(&db_path(dir))?;
     index.exclude_directory(dir)?;
-    let report = index.rebuild(roots, cancel)?;
-    let marker = Settings {
-        roots: roots.to_vec(),
-    };
-    if let Err(error) = serde_json::to_vec(&marker)
-        .map_err(io::Error::other)
-        .and_then(|bytes| write_atomic(&dir.join("last-rebuild.json"), &bytes))
-    {
-        eprintln!("FindWiz could not record the last rebuild time: {error}");
-    }
-    Ok(report)
-}
-
-fn recently_rebuilt(dir: &Path, settings: &Settings) -> bool {
-    let marker = dir.join("last-rebuild.json");
-    let recent = fs::metadata(&marker)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age < RECENT_REBUILD);
-    recent
-        && db_path(dir).is_file()
-        && fs::read(marker)
-            .ok()
-            .and_then(|data| serde_json::from_slice::<Settings>(&data).ok())
-            .is_some_and(|rebuilt| &rebuilt == settings)
+    Ok(index.rebuild(roots, cancel)?)
 }
 
 fn lock_writer(dir: &Path) -> io::Result<File> {
@@ -452,12 +426,7 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
                         (watcher, unwatched) =
                             start_watcher(&settings.roots, dir, &pending, &sender);
                         next_unwatched = now + UNWATCHED_INTERVAL;
-                        next_periodic = if configured.is_none() && recently_rebuilt(dir, &settings)
-                        {
-                            now + RECONCILE_INTERVAL
-                        } else {
-                            now
-                        };
+                        next_periodic = now;
                         configured = Some(settings);
                     }
                 }

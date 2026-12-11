@@ -11,6 +11,11 @@ pub fn login_state() -> io::Result<bool> {
 }
 
 pub fn set_login_startup(enabled: bool, executable: &Path) -> io::Result<()> {
+    if std::env::var_os("FINDWIZ_STATE_DIR").is_some() {
+        return Err(io::Error::other(
+            "Sign-in startup can only be changed when using the default state directory.",
+        ));
+    }
     if enabled && (!executable.is_absolute() || !executable.is_file()) {
         return Err(io::Error::other(
             "Could not locate the FindWiz desktop executable.",

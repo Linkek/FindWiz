@@ -242,8 +242,7 @@ fn read_only_open_does_not_create_and_deadline_is_enforced() {
 
 #[cfg(unix)]
 #[test]
-fn unix_links_are_not_followed_and_native_paths_are_lossless() {
-    use std::os::unix::ffi::OsStringExt;
+fn unix_links_are_not_followed() {
     use std::os::unix::fs::symlink;
 
     let (_temp, base) = fixture();
@@ -252,8 +251,6 @@ fn unix_links_are_not_followed_and_native_paths_are_lossless() {
     fs::create_dir(&root).unwrap();
     fs::create_dir(&outside).unwrap();
     file(outside.join("out-of-scope.txt"));
-    let native = root.join(OsString::from_vec(b"invalid-\xfe-name.txt".to_vec()));
-    file(&native);
     symlink(&outside, root.join("escape-dir")).unwrap();
     symlink(&root, root.join("loop-dir")).unwrap();
     let mut index = Index::open(&base.join("index.sqlite")).unwrap();
@@ -263,9 +260,8 @@ fn unix_links_are_not_followed_and_native_paths_are_lossless() {
             .rebuild(std::slice::from_ref(&root), &cancel)
             .unwrap()
             .entries,
-        3
+        2
     );
-    assert_eq!(index.search("invalid-�", 10).unwrap()[0].path, native);
     assert_eq!(
         index.search("escape", 10).unwrap()[0].kind,
         EntryKind::Symlink
@@ -275,6 +271,22 @@ fn unix_links_are_not_followed_and_native_paths_are_lossless() {
         index.rebuild(&[root.join("escape-dir")], &cancel),
         Err(IndexError::Root { .. })
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_paths_with_non_utf8_names_are_lossless() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let (_temp, base) = fixture();
+    let root = base.join("scan");
+    fs::create_dir(&root).unwrap();
+    let native = root.join(OsString::from_vec(b"invalid-\xfe-name.txt".to_vec()));
+    file(&native);
+    let mut index = Index::open(&base.join("index.sqlite")).unwrap();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(index.rebuild(&[root], &cancel).unwrap().entries, 1);
+    assert_eq!(index.search("invalid-�", 10).unwrap()[0].path, native);
 }
 
 #[cfg(windows)]

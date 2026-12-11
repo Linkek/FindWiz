@@ -28,7 +28,7 @@ def findwiz(cli, state_dir, *arguments):
 
 
 def search(cli, state_dir, query, limit=1_000):
-    return findwiz(cli, state_dir, "search", query, "--limit", str(limit))["results"]
+    return findwiz(cli, state_dir, "--limit", str(limit), "search", "--", query)["results"]
 
 
 def path_key(path):
@@ -69,8 +69,8 @@ def make_files(parent, names):
 
 
 def check_fixture(cli, workspace):
-    primary = workspace / "checks" / "p"
-    secondary = workspace / "checks" / "s"
+    primary = workspace / "checks" / "p Files å"
+    secondary = workspace / "checks" / "s Files"
     state_dir = workspace / "check-state"
     named_directory = primary / "directory-only-token"
     ignored_directory = primary / ".ignored"
@@ -79,7 +79,8 @@ def check_fixture(cli, workspace):
     make_files(primary, ["rank-me", "rank-me-earlier.txt", "try-rank-me-later.txt",
                          "Straße-Tabelle.txt", "CAFÉ-A.png", "Cafe\u0301-B.png",
                          "cafe-C.png", "[literal].txt", ".hidden-token.txt",
-                         "m[at]ch.txt", "ФОТО.jpg", "データ.json"])
+                         "m[at]ch.txt", "ФОТО.jpg", "データ.json", "--literal-flag.txt",
+                         "L'été 2025.txt"])
     make_files(secondary, ["RANK-ME-secondary.csv", "FOTO.jpg", "other-root.txt"])
     make_files(named_directory, ["nested.txt"])
     make_files(ignored_directory, ["ignored-token.log"])
@@ -104,7 +105,7 @@ def check_fixture(cli, workspace):
                "STRASSE", "Café", "CAFE\u0301", "cafe", "[literal]", "[at]", ".png",
                "фото", "データ", "hidden-token", "ignored-token", ".gitignore",
                "other-root", "Wiz", "astro_0", ".pdf", "atex", "group-0", "z-nomatch",
-               "é", "zz", ".p")
+               "é", "zz", ".p", "--literal-flag", "L'ÉTÉ 2025")
     for query in queries:
         check_hits(actual_hits(search(cli, state_dir, query)),
                    expected_hits(entries, query), repr(query))
@@ -156,7 +157,7 @@ def wait_for(predicate, description, timeout=15):
     while perf_counter() - started < timeout:
         if predicate():
             return round((perf_counter() - started) * 1_000, 3)
-        sleep(0.25)
+        sleep(0.1)
     raise AssertionError(f"Timed out waiting for {description}")
 
 
@@ -173,16 +174,16 @@ def check_background(cli, workspace):
         raise AssertionError(f"Index should contain just the marker file: {build}")
     check_hits(actual_hits(search(cli, state_dir, "index.sqlite3")), set(), "state exclusion")
 
+    # A worker starting with a saved index must catch changes made while it was off.
+    initial = root / "marker-before-worker.txt"
+    initial.touch()
     arguments = [cli, "--state-dir", state_dir, "background"]
     with tempfile.TemporaryFile() as logs:
         with subprocess.Popen(arguments, stdout=subprocess.DEVNULL, stderr=logs) as worker:
             try:
-                # The initial refresh proves the watcher was installed before any changes below.
-                initial = root / "marker-before-worker.txt"
-                initial.touch()
-                wait_for(lambda: bool(search(cli, state_dir, initial.name)), "initial refresh")
-                if not findwiz(cli, state_dir, "status")["background_running"]:
-                    raise AssertionError("CLI did not report the active background service")
+                wait_for(lambda: findwiz(cli, state_dir, "status")["background_running"],
+                         "the background lock")
+                wait_for(lambda: bool(search(cli, state_dir, initial.name)), "startup catch-up")
                 subprocess.run(arguments, check=True, timeout=4, capture_output=True)
                 original.rename(renamed)
                 extra.touch()
@@ -192,6 +193,11 @@ def check_background(cli, workspace):
                     lambda: set(actual_hits(search(cli, state_dir, "marker-"))) == expected,
                     "watch-driven create, rename and deletion")
                 check_hits(actual_hits(search(cli, state_dir, "marker-")), expected, "watched changes")
+                recased = extra.with_name(extra.name.upper())
+                extra.rename(recased)
+                wait_for(lambda: [Path(hit["path"]).name for hit in
+                                 search(cli, state_dir, extra.name)] == [recased.name],
+                         "a case-only rename with one result")
                 check_hits(actual_hits(search(cli, state_dir, "private-state")), set(),
                            "state exclusion after watched changes")
                 database = state_dir / "index.sqlite3"
@@ -215,7 +221,8 @@ def check_background(cli, workspace):
     if findwiz(cli, state_dir, "status")["background_running"]:
         raise AssertionError("CLI did not release its background lock when the process stopped")
     return {"watch_refresh_ms": refreshed_ms, "checks": ["isolated background process",
-            "single instance", "create, rename and deletion", "state exclusion", "idle stability"]}
+            "single instance", "startup catch-up", "create, rename and deletion", "state exclusion",
+            "case-only rename", "idle stability"]}
 
 
 def rg_search(rg, data_dir, query):
