@@ -641,6 +641,7 @@ impl FindWiz {
             if cancel {
                 resident.shortcut_edit = None;
                 resident.shortcut_error = None;
+                ui.ctx().request_repaint();
             } else if enabled && save {
                 if let Some(shortcut) = Shortcut::parse(text) {
                     resident.set_shortcut(shortcut);
@@ -663,6 +664,7 @@ impl FindWiz {
                     resident.shortcut_error = None;
                     resident.shortcut_edit = Some(resident.shortcut.to_string());
                     ui.memory_mut(|memory| memory.request_focus(input_id));
+                    ui.ctx().request_repaint();
                     return;
                 }
                 if ui
