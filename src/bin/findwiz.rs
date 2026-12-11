@@ -101,6 +101,7 @@ fn main() -> std::process::ExitCode {
             .with_app_id("io.github.linkek.findwiz")
             .with_title("FindWiz")
             .with_visible(!background)
+            .with_active(!background)
             .with_inner_size([900.0, 620.0])
             .with_min_inner_size([480.0, 440.0])
             .with_icon(
@@ -314,7 +315,9 @@ impl FindWiz {
                     match result {
                         Ok(found) => {
                             self.search_error = None;
+                            let previous = self.selected;
                             replace_results(&mut self.results, &mut self.selected, found);
+                            self.scroll_to_selected |= previous != self.selected;
                         }
                         Err(error) => {
                             self.search_error = Some(format!("Could not search the index. {error}"))

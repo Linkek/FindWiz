@@ -57,6 +57,7 @@ pub(super) struct Resident {
     context: Arc<Mutex<Option<egui::Context>>>,
     changes: Sender<Shortcut>,
     quitting: bool,
+    hide_after_first_paint: bool,
     shortcut: Shortcut,
     shortcut_error: Option<String>,
     shortcut_pending: bool,
@@ -91,6 +92,7 @@ pub(super) fn launch(launch: &Launch) -> io::Result<Option<Resident>> {
         context,
         changes: change_tx,
         quitting: false,
+        hide_after_first_paint: matches!(launch, Launch::Background),
         shortcut: Shortcut::DEFAULT,
         shortcut_error: None,
         shortcut_pending: false,
@@ -509,7 +511,10 @@ unsafe extern "system" fn window_message(
                 return 0;
             }
             STOP_RESIDENT => {
-                unsafe { PostQuitMessage(0) };
+                unsafe {
+                    EndMenu();
+                    PostQuitMessage(0);
+                }
                 return 0;
             }
             other if state.taskbar_created != 0 && other == state.taskbar_created => {
@@ -551,9 +556,18 @@ impl FindWiz {
                 Event::Icon(ready) => resident.icon_ready = ready,
             }
         }
-        if context.input(|input| input.viewport().close_requested()) && resident.icon_ready {
+        let close_to_tray =
+            context.input(|input| input.viewport().close_requested()) && resident.icon_ready;
+        if close_to_tray {
             resident.shortcut_edit = None;
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        // Eframe shows the root after its initial Glow frame regardless of its
+        // builder's visibility. Viewport visibility commands apply after that.
+        let first_paint = resident.hide_after_first_paint
+            && context.input(|input| input.viewport().visible() != Some(false));
+        if first_paint || close_to_tray {
+            resident.hide_after_first_paint = false;
             context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         match activation {
@@ -572,11 +586,13 @@ impl FindWiz {
         };
         self.quick_search.dismiss(context);
         resident.shortcut_edit = None;
+        resident.hide_after_first_paint = false;
         use egui::ViewportCommand as Command;
         context.send_viewport_cmd(Command::Visible(true));
         context.send_viewport_cmd(Command::Minimized(false));
         context.send_viewport_cmd(Command::Focus);
         if !query.is_empty() {
+            self.close_preferences();
             self.query = query;
             self.schedule_search(Duration::ZERO);
             context.request_repaint();

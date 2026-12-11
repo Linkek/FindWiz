@@ -3,6 +3,8 @@
 
 pub(crate) mod boundary;
 mod live;
+#[cfg(windows)]
+mod windows_dirs;
 use boundary::Mounts;
 pub use live::IndexProgress;
 
@@ -18,13 +20,15 @@ use std::time::{Duration, Instant};
 
 use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, DirEntry, Metadata};
+use cap_std::fs::{Dir, Metadata};
 use caseless::Caseless;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Statement, TransactionBehavior, params,
 };
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
+#[cfg(windows)]
+use windows_dirs::read_entries;
 
 const APPLICATION_ID: i32 = 0x4649_4e44;
 const SCHEMA_VERSION: i32 = 1;
@@ -787,12 +791,12 @@ pub(crate) fn normalize_root(path: &Path) -> Result<PathBuf, IndexError> {
 
 pub(crate) fn readable_root(path: &Path) -> Result<PathBuf, IndexError> {
     let path = normalize_root(path)?;
-    let _entries = open_root(&path)
-        .and_then(|dir| dir.entries())
-        .map_err(|source| IndexError::Root {
-            path: path.clone(),
-            source,
-        })?;
+    let error = |source| IndexError::Root {
+        path: path.clone(),
+        source,
+    };
+    let dir = open_root(&path).map_err(error)?;
+    let _entries = read_entries(&dir).map_err(error)?;
     Ok(path)
 }
 
@@ -942,6 +946,11 @@ struct ScanSample<'a> {
     directories: u64,
 }
 
+struct ReadEntry {
+    name: OsString,
+    kind: io::Result<EntryKind>,
+}
+
 fn reset_entries(db: &Connection) -> Result<(), IndexError> {
     db.execute_batch(
         "INSERT INTO name_search(name_search) VALUES('delete-all'); DELETE FROM roots;",
@@ -1052,7 +1061,7 @@ fn scan_root(
     {
         return Ok(());
     }
-    let entries = root.entries().map_err(error)?;
+    let entries = read_entries(&root).map_err(error)?;
     let mut scan = Scan {
         configured,
         cancel,
@@ -1067,7 +1076,7 @@ impl Scan<'_> {
     fn walk(
         &mut self,
         dir: &Dir,
-        entries: cap_std::fs::ReadDir,
+        entries: impl Iterator<Item = io::Result<ReadEntry>>,
         path: &mut PathBuf,
         ancestors: &mut Vec<(u64, u64)>,
     ) -> Result<(), IndexError> {
@@ -1087,9 +1096,8 @@ impl Scan<'_> {
                     continue;
                 }
             };
-            let name = entry.file_name();
-            path.push(&name);
-            let result = self.visit(dir, &entry, &name, path, ancestors);
+            path.push(&entry.name);
+            let result = self.visit(dir, entry.kind, &entry.name, path, ancestors);
             path.pop();
             result?;
         }
@@ -1099,7 +1107,7 @@ impl Scan<'_> {
     fn visit(
         &mut self,
         dir: &Dir,
-        entry: &DirEntry,
+        kind: io::Result<EntryKind>,
         name: &OsStr,
         path: &mut PathBuf,
         ancestors: &mut Vec<(u64, u64)>,
@@ -1113,7 +1121,7 @@ impl Scan<'_> {
         {
             return Ok(());
         }
-        let kind = match entry_kind(entry) {
+        let kind = match kind {
             Ok(kind) => kind,
             Err(error) => {
                 self.report.issue(path, error);
@@ -1163,7 +1171,7 @@ impl Scan<'_> {
         let Some((child, id)) = child else {
             return Ok(());
         };
-        match child.entries() {
+        match read_entries(&child) {
             Ok(entries) => {
                 ancestors.push(id);
                 let result = self.walk(&child, entries, path, ancestors);
@@ -1197,21 +1205,24 @@ fn directory_id(metadata: &Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-fn entry_kind(entry: &DirEntry) -> io::Result<EntryKind> {
-    let kind = entry.file_type()?;
-    #[cfg(windows)]
-    if kind.is_dir() && is_reparse_point(&entry.metadata()?) {
-        return Ok(EntryKind::Symlink);
-    }
-    if kind.is_symlink() {
-        Ok(EntryKind::Symlink)
-    } else if kind.is_dir() {
-        Ok(EntryKind::Directory)
-    } else if kind.is_file() {
-        Ok(EntryKind::File)
-    } else {
-        Ok(EntryKind::Other)
-    }
+#[cfg(not(windows))]
+fn read_entries(dir: &Dir) -> io::Result<impl Iterator<Item = io::Result<ReadEntry>>> {
+    Ok(dir.entries()?.map(|entry| {
+        entry.map(|entry| ReadEntry {
+            name: entry.file_name(),
+            kind: entry.file_type().map(|kind| {
+                if kind.is_symlink() {
+                    EntryKind::Symlink
+                } else if kind.is_dir() {
+                    EntryKind::Directory
+                } else if kind.is_file() {
+                    EntryKind::File
+                } else {
+                    EntryKind::Other
+                }
+            }),
+        })
+    }))
 }
 
 fn metadata_kind(metadata: &Metadata) -> EntryKind {
@@ -1227,9 +1238,11 @@ fn metadata_kind(metadata: &Metadata) -> EntryKind {
 }
 
 #[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+#[cfg(windows)]
 fn is_reparse_point(metadata: &Metadata) -> bool {
     use cap_std::fs::MetadataExt as _;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 

@@ -462,6 +462,40 @@ fn windows_root_alias_is_deduplicated_and_case_change_reconciles() {
 
 #[cfg(windows)]
 #[test]
+#[ignore = "requires a writable SMB fixture in FINDWIZ_TEST_UNC_DIR"]
+fn windows_unc_crawl_and_file_delta() {
+    let share = PathBuf::from(std::env::var_os("FINDWIZ_TEST_UNC_DIR").unwrap());
+    assert!(Mounts::read().is_network(&share));
+    let remote_fixture = tempfile::tempdir_in(share).unwrap();
+    let (_temp, base) = fixture();
+    let root = remote_fixture.path();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let original = nested.join("unique-remote-original.txt");
+    let renamed = nested.join("unique-remote-renamed.txt");
+    file(&original);
+    let mut index = Index::open(&base.join("index.sqlite")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let report = index.rebuild(&[root.to_path_buf()], &cancel).unwrap();
+    assert_eq!(report.entries, 2);
+    assert_eq!(
+        index.search("remote-original", 10).unwrap()[0].path,
+        original
+    );
+
+    fs::rename(&original, &renamed).unwrap();
+    assert_eq!(
+        index
+            .apply_file_changes(&[original, renamed.clone()], &cancel)
+            .unwrap(),
+        FileChanges::Applied { changed: 2 },
+    );
+    assert!(index.search("remote-original", 10).unwrap().is_empty());
+    assert_eq!(index.search("remote-renamed", 10).unwrap()[0].path, renamed);
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_state_directory_identity_omits_its_own_entry() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("files");

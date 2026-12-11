@@ -61,7 +61,7 @@ struct Delivery {
 impl Delivery {
     fn send(&self, event: Event) {
         if self.sender.send(event).is_ok() {
-            self.context.request_repaint();
+            self.context.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 

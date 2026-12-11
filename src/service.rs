@@ -850,7 +850,11 @@ mod tests {
                                 if progress.visible && progress.current_path.is_some())
                         {
                             let index = Index::open_read_only(&db_path(state)).unwrap();
-                            if index.contains_path(removed_during_scan).unwrap() {
+                            if !index
+                                .search("deleted-during-initial", 1)
+                                .unwrap()
+                                .is_empty()
+                            {
                                 fs::remove_file(removed_during_scan).unwrap();
                                 removed = true;
                             }

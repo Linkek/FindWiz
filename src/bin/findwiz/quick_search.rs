@@ -36,7 +36,7 @@ enum Action {
 }
 
 struct Session {
-    opened: Instant,
+    first_draw: Option<Instant>,
     work_area: Option<RECT>,
     request_focus: bool,
     had_focus: bool,
@@ -46,6 +46,7 @@ struct Session {
     selected: usize,
     scroll_to_selected: bool,
     searching: bool,
+    has_index_scope: bool,
     indexing: bool,
     opening: bool,
     error: Option<String>,
@@ -61,13 +62,13 @@ impl QuickSearch {
         if let Some(session) = &self.session {
             let mut session = session.lock().unwrap_or_else(|error| error.into_inner());
             if !session.closing {
-                session.opened = Instant::now();
+                session.first_draw = None;
                 session.request_focus = true;
                 return;
             }
         }
         self.session = Some(Arc::new(Mutex::new(Session {
-            opened: Instant::now(),
+            first_draw: None,
             work_area: monitor_work_area(from_tray),
             request_focus: true,
             had_focus: false,
@@ -77,6 +78,7 @@ impl QuickSearch {
             selected: 0,
             scroll_to_selected: false,
             searching: false,
+            has_index_scope: false,
             indexing: false,
             opening: false,
             error: None,
@@ -134,6 +136,7 @@ impl FindWiz {
         let height = {
             let mut session = session.lock().unwrap_or_else(|error| error.into_inner());
             session.searching = self.search.is_some() || self.due.is_some();
+            session.has_index_scope = self.has_index_scope();
             session.indexing = self.progress.is_some() || self.awaiting_update.is_some();
             session.opening = self.file_action_pending;
             session.error = self.search_error.clone().or_else(|| self.error.clone());
@@ -207,7 +210,7 @@ impl Session {
             return;
         }
         if !focused {
-            let elapsed = self.opened.elapsed();
+            let elapsed = self.first_draw.get_or_insert_with(Instant::now).elapsed();
             if elapsed >= FOCUS_TIMEOUT {
                 self.send(&context, Action::Dismiss);
                 return;
@@ -257,7 +260,7 @@ impl Session {
             let mut edit = wiz_ui::text_edit(ui, &mut self.query)
                 .id(egui::Id::new("findwiz_quick_query"))
                 .hint_text("Search for a file or folder")
-                .desired_width((ui.available_width() - 102.0).max(0.0))
+                .desired_width((ui.available_width() - 116.0).max(0.0))
                 .show(ui);
             edit.response.widget_info(|| {
                 egui::WidgetInfo::labeled(
@@ -290,6 +293,10 @@ impl Session {
     }
 
     fn results(&mut self, ui: &mut egui::Ui, (up, down, enter): (bool, bool, bool)) {
+        if !self.has_index_scope {
+            ui.label(RichText::new("Choose search sources in FindWiz").color(MUTED));
+            return;
+        }
         let Some(results) = &self.results else {
             if self.searching {
                 ui.spinner();

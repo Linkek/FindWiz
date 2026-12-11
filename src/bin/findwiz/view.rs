@@ -578,11 +578,7 @@ impl FindWiz {
             action = Some(SettingsAction::SetLogin(enabled));
         }
         #[cfg(windows)]
-        if let Some(error) = &self.tray_error {
-            ui.colored_label(AMBER, format!("Could not start the tray controls. {error}"));
-        } else {
-            self.tray_shortcut(ui);
-        }
+        self.tray_shortcut(ui);
         if let Some(error) = &self.error {
             ui.colored_label(AMBER, error);
         }
