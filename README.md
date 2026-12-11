@@ -10,16 +10,44 @@
 
 ## Install
 
-Every desktop download includes the command-line tool. Find the [release notes](https://github.com/Linkek/FindWiz/releases/latest) and [SHA-256 checksums](https://github.com/Linkek/FindWiz/releases/latest/download/SHA256SUMS) on GitHub.
+Each package includes the desktop app and the [command-line tool](#command-line).
 
-| System | Download | Setup |
+| System | Install | Portable |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-windows-x64-setup.exe) or [portable ZIP](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-windows-x64-portable.zip) | Run the installer or extract the ZIP and open `findwiz.exe`. |
-| macOS with Apple Silicon | [DMG](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-apple-silicon.dmg) | On macOS 12 or later, open the image and copy FindWiz into Applications. |
-| macOS with Intel | [DMG](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-intel.dmg) | On macOS 12 or later, open the image and copy FindWiz into Applications. |
-| Linux x64 | [Debian package](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-linux-x64.deb) or [tar archive](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-linux-x64.tar.gz) | Install the downloaded package with `sudo apt install ./findwiz-linux-x64.deb`, or extract the archive and run `./findwiz`. |
+| Windows x64 | [Setup EXE](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-windows-x64-setup.exe) | [ZIP](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-windows-x64-portable.zip) |
+| macOS with Apple Silicon | [Universal DMG](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-universal.dmg) · [Apple Silicon DMG](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-apple-silicon.dmg) | [Apple Silicon tar archive](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-apple-silicon.tar.gz) |
+| macOS with Intel | [Universal DMG](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-universal.dmg) · [Intel DMG](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-intel.dmg) | [Intel tar archive](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-intel.tar.gz) |
+| Linux x64 | [DEB](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-linux-x64.deb) · [RPM](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-linux-x64.rpm) | [Tar archive](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-linux-x64.tar.gz) |
 
-For scripted installation, download [install.ps1](https://github.com/Linkek/FindWiz/releases/latest/download/install.ps1) on Windows or [install.sh](https://github.com/Linkek/FindWiz/releases/latest/download/install.sh) on macOS and Linux. Run the downloaded script with PowerShell or `sh`. The current release is the default. To pin a release, pass `-Version v0.1.0` to the PowerShell script or `--version v0.1.0` to the shell script.
+- **Windows.** Run the setup EXE or extract the ZIP and open `findwiz.exe`.
+- **macOS.** Open a DMG and drag FindWiz into Applications, or extract the tar archive and open `FindWiz.app`.
+- **Linux.** Install the download with `sudo apt install ./findwiz-linux-x64.deb` on Debian-based systems or `sudo dnf install ./findwiz-linux-x64.rpm` on Fedora. From the extracted tar archive, run `./findwiz`.
+
+### Scripted installation
+
+Download the script for your system and compare its hash with the release manifest before running it. The scripts use the latest release by default and verify the downloaded package.
+
+| System | Script | Run after downloading |
+| --- | --- | --- |
+| Windows x64 | [install.ps1](https://github.com/Linkek/FindWiz/releases/latest/download/install.ps1) | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` |
+| macOS and Linux | [install.sh](https://github.com/Linkek/FindWiz/releases/latest/download/install.sh) | `sh ./install.sh` |
+
+To select a release, pass `-Version v0.1.1` on Windows or `--version v0.1.1` on macOS and Linux. On Windows, pass `-Interactive` to show the setup wizard.
+
+On Linux, the shell installer adds a desktop launcher and installs both executables in `~/.local/bin`. On macOS, it installs the app in `~/Applications` and links the CLI in `~/.local/bin`.
+
+### Release notes and verification
+
+Compare the downloaded file’s SHA-256 hash with the entry for that filename in the manifest. Use `Get-FileHash` in PowerShell, `shasum -a 256` on macOS, or `sha256sum` on Linux. [Release notes](https://github.com/Linkek/FindWiz/releases/latest) · [SHA-256 manifest](https://github.com/Linkek/FindWiz/releases/latest/download/SHA256SUMS) · [Build from source](#build-from-source)
+
+<details>
+<summary>Platform requirements and signing</summary>
+
+- **Windows.** Setup installs for the current user, adds a Start menu shortcut, and puts the CLI on the user’s `PATH`. The Windows executables are unsigned, so SmartScreen may show a prompt.
+- **Linux.** The x64 packages are built on Ubuntu 22.04. Install the DEB or RPM package for GNOME Activities search.
+- **macOS.** FindWiz requires macOS 12 or later. The app bundles are ad-hoc signed and ship without Apple notarization. For a Gatekeeper prompt, see [Apple’s instructions for opening an app from an unidentified developer](https://support.apple.com/en-us/102445).
+
+</details>
 
 ## Search your files
 
@@ -33,7 +61,7 @@ The desktop app and CLI share a local index for your account. FindWiz indexes na
 
 **Windows.** The installer registers a Start menu shortcut you can find with **Win+S**. To make an existing local folder eligible for taskbar file results, explicitly include it in Windows Search. Windows maintains that index and controls when those results appear. [Windows Search setup and permissions](docs/windows-search.md)
 
-**GNOME.** Install the Debian package and build your FindWiz index. Open Activities with the Super key and type part of a filename. FindWiz searches the existing index for that phrase, ignoring case. If FindWiz doesn’t appear in results, check **Settings → Search** and enable FindWiz. Sign out and back in if GNOME needs to reload the provider.
+**GNOME.** Install the DEB or RPM package and build your FindWiz index. Open Activities with the Super key and type part of a filename. FindWiz searches the existing index for that phrase, ignoring case. If FindWiz doesn’t appear in results, check **Settings → Search** and enable FindWiz. Sign out and back in if GNOME needs to reload the provider.
 
 ## Command line
 
@@ -60,16 +88,20 @@ On Windows, `findwiz-cli windows-search status <folder>` checks whether a folder
 
 ## Build from source
 
-Install the current stable Rust toolchain. On Windows use the MSVC Rust toolchain and MSVC C++ Build Tools. On macOS install the Xcode Command Line Tools.
+Install the current [stable Rust toolchain](https://rustup.rs/). On Windows, use the MSVC Rust toolchain and Visual Studio C++ Build Tools. On macOS, install the Xcode Command Line Tools. On Ubuntu, follow the **Install Linux build and smoke-test dependencies** step in the [build workflow](.github/workflows/native-release.yml).
 
 ```sh
+git clone https://github.com/Linkek/FindWiz.git
+cd FindWiz
 cargo build --locked --release --bin findwiz --bin findwiz-cli
 cargo build --locked --release --no-default-features --bin findwiz-cli
 ```
 
 The second command builds the CLI on its own. Binaries are written to `target/release` by default.
 
-## SpaceWiz
+<a name="spacewiz"></a>
+
+## Companion app
 
 FindWiz is a companion to [SpaceWiz](https://linkek.github.io/SpaceWiz/), the visual disk space analyzer for finding what takes up storage.
 

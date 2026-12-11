@@ -107,10 +107,11 @@ h2 { font-size: clamp(2.3rem, 4.35vw, 3.9rem); letter-spacing: -.055em; }
 .download-card h3 { font-size: 1.32rem; letter-spacing: -.03em; }
 .download-card p { margin-block: .6rem 1rem; font-size: .92rem; }
 .download-card a { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; padding-block: .6rem; border-top: 1px solid #e1d6ee; color: #4a2d71; font-size: .9rem; font-weight: 650; text-decoration: none; }
-.download-card a:first-of-type { margin-top: auto; }
+.download-card a.download-primary { padding: .6rem .75rem; margin-bottom: .25rem; border: 0; border-radius: 6px; background: #4a2d71; color: #fff; }
+.download-card a.download-primary:hover { text-decoration-color: currentColor; }
 .download-card a:last-of-type { padding-bottom: 0; }
 .download-card a:hover { text-decoration: underline; }
-.download-card small { font-size: .68rem; font-weight: 500; }
+.download-card small { font-size: .68rem; font-weight: 500; white-space: nowrap; }
 .release-links { display: flex; flex-wrap: wrap; gap: .75rem 1.35rem; margin-top: 1.35rem; color: #4a2d71; font-size: .88rem; }
 
 .companion { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem 2rem; padding-block: 2.5rem; }

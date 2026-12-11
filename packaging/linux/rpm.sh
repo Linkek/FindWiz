@@ -19,6 +19,7 @@ trap 'rm -rf -- "$stage"' EXIT
 dpkg-deb --extract "$deb" "$stage/payload"
 cat > "$stage/findwiz.spec" <<SPEC
 %global debug_package %{nil}
+%global _build_id_links none
 %global __os_install_post %{nil}
 
 Name: findwiz
@@ -58,17 +59,18 @@ cp -a "\$RPM_PAYLOAD/usr" "%{buildroot}/"
 SPEC
 
 RPM_PAYLOAD="$stage/payload" rpmbuild -bb --define "_topdir $stage" "$stage/findwiz.spec"
-rpm="$stage/RPMS/x86_64/findwiz-$version-1.x86_64.rpm"
-[[ "$(rpm -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH}' "$rpm")" == "findwiz $version 1 x86_64" ]]
-requires=$(rpm -qp --requires "$rpm")
+package="$stage/RPMS/x86_64/findwiz-$version-1.x86_64.rpm"
+[[ "$(rpm -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH}' "$package")" == "findwiz $version 1 x86_64" ]]
+requires=$(rpm -qp --requires "$package")
 grep -Fq 'libc.so.6(GLIBC_' <<< "$requires"
-rpm --checksig --nosignature "$rpm"
+rpmkeys --checksig --nosignature "$package"
 
 mkdir "$stage/check"
-rpm2cpio "$rpm" | (cd -- "$stage/check" && cpio -id --quiet)
+rpm2cpio "$package" | (cd -- "$stage/check" && cpio -id --quiet)
 diff -qr "$stage/payload/usr" "$stage/check/usr"
+[[ -x "$stage/check/usr/bin/findwiz" ]]
 desktop-file-validate "$stage/check/usr/share/applications/io.github.linkek.findwiz.desktop"
 python3 "$repo/packaging/test-cli.py" "$stage/check/usr/bin/findwiz-cli" "$version"
 [[ "$("$stage/check/usr/bin/findwiz-provider" --version)" == "findwiz-provider $version" ]]
 
-install -m 644 "$rpm" "$output/findwiz-linux-x64.rpm"
+install -m 644 "$package" "$output/findwiz-linux-x64.rpm"
