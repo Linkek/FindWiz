@@ -1,3 +1,4 @@
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,6 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::SystemTime;
 
+use cap_fs_ext::MetadataExt;
 use eframe::egui;
 use findwiz::index::{Index, IndexStats, SearchHit};
 use findwiz::service::{self, BackgroundEvent, BackgroundStatus, Settings};
@@ -41,7 +43,7 @@ pub(super) enum FolderPicker {
 
 pub(super) struct Overview {
     pub(super) stats: IndexStats,
-    pub(super) revision: Option<i64>,
+    pub(super) revision: Option<(u64, i64)>,
     pub(super) disk_bytes: Option<u64>,
     pub(super) retained_copy: Option<PathBuf>,
     pub(super) background: Option<BackgroundStatus>,
@@ -127,7 +129,7 @@ impl Workers {
         let directory = directory.to_owned();
         let delivery = self.delivery.clone();
         thread::spawn(move || {
-            let mut index = None;
+            let mut reader = Reader::default();
             while let Ok(request) = receive.recv() {
                 match request {
                     Request::Overview {
@@ -140,21 +142,23 @@ impl Workers {
                             }
                             Ok(settings) => Event::Overview(
                                 reader_generation,
-                                service::checked_db_path_for(&directory, &settings)
-                                    .map_err(|error| error.to_string())
-                                    .and_then(|path| {
-                                        overview(&mut index, &directory, &path, external_watcher)
-                                    })
+                                overview(&mut reader, &directory, &settings, external_watcher)
                                     .map(Box::new),
                             ),
                             Err(error) => {
                                 Event::Overview(reader_generation, Err(error.to_string()))
                             }
                         };
+                        if matches!(
+                            event,
+                            Event::Overview(_, Err(_)) | Event::SettingsChanged(..)
+                        ) {
+                            reader.cached = None;
+                        }
                         delivery.send(event);
                     }
                     Request::Close => {
-                        drop(index.take());
+                        drop(reader.cached.take());
                         delivery.send(Event::IndexClosed);
                         break;
                     }
@@ -172,11 +176,12 @@ impl Workers {
                             if settings.index_directory != index_directory {
                                 return Err("The index storage folder changed.".into());
                             }
-                            let database = service::checked_db_path_for(&directory, &settings)
-                                .map_err(|error| error.to_string())?;
-                            search(&mut index, &database, &query, &cancelled)
+                            search(&mut reader, &directory, &settings, &query, &cancelled)
                         })();
                         if !cancelled.load(Ordering::Relaxed) {
+                            if found.is_err() {
+                                reader.cached = None;
+                            }
                             delivery.send(Event::Search(generation, found));
                         }
                     }
@@ -322,20 +327,87 @@ impl Workers {
     }
 }
 
-fn get_index<'a>(
-    index: &'a mut Option<Index>,
-    database: &Path,
-) -> Result<Option<&'a Index>, String> {
-    if index.is_none() && database.try_exists().map_err(|error| error.to_string())? {
-        *index = Some(Index::open_read_only(database).map_err(|error| error.to_string())?);
+#[derive(Default)]
+struct Reader {
+    cached: Option<CachedIndex>,
+    version: u64,
+}
+
+struct CachedIndex {
+    index: Index,
+    key: ReaderKey,
+    version: u64,
+}
+
+#[derive(Eq, PartialEq)]
+struct ReaderKey {
+    path: PathBuf,
+    storage_id: Option<String>,
+    file_id: (u64, u64),
+}
+
+impl ReaderKey {
+    fn read(directory: &Path, settings: &Settings) -> io::Result<Option<Self>> {
+        let (path, storage_id) = service::checked_db_location_for(directory, settings)?;
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => cap_std::fs::File::from_std(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let metadata = file.metadata()?;
+        Ok(Some(Self {
+            path,
+            storage_id,
+            file_id: (metadata.dev(), metadata.ino()),
+        }))
     }
-    Ok(index.as_ref())
+}
+
+impl Reader {
+    fn open(
+        &mut self,
+        directory: &Path,
+        settings: &Settings,
+    ) -> Result<Option<&CachedIndex>, String> {
+        let key = match ReaderKey::read(directory, settings) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                self.cached = None;
+                return Ok(None);
+            }
+            Err(error) => {
+                self.cached = None;
+                return Err(error.to_string());
+            }
+        };
+        if self.cached.as_ref().is_none_or(|cached| cached.key != key) {
+            self.cached = None;
+            let index = Index::open_read_only(&key.path).map_err(|error| error.to_string())?;
+            if ReaderKey::read(directory, settings)
+                .map_err(|error| error.to_string())?
+                .as_ref()
+                != Some(&key)
+            {
+                return Err(
+                    "Index storage changed while opening. Reconnect the original index drive."
+                        .into(),
+                );
+            }
+            self.version = self.version.wrapping_add(1);
+            self.cached = Some(CachedIndex {
+                index,
+                key,
+                version: self.version,
+            });
+        }
+        Ok(self.cached.as_ref())
+    }
 }
 
 fn overview(
-    index: &mut Option<Index>,
+    reader: &mut Reader,
     directory: &Path,
-    database: &Path,
+    settings: &Settings,
     external_watcher: bool,
 ) -> Result<Overview, String> {
     let background = if external_watcher {
@@ -347,7 +419,7 @@ fn overview(
         .ok()
         .flatten()
         .filter(|path| path.try_exists().unwrap_or(true));
-    let Some(index) = get_index(index, database)? else {
+    let Some(cached) = reader.open(directory, settings)? else {
         return Ok(Overview {
             stats: IndexStats::default(),
             revision: None,
@@ -358,9 +430,12 @@ fn overview(
     };
     Ok(Overview {
         // Read this before the snapshot stats so a racing commit is visible on the next poll.
-        revision: Some(index.revision().map_err(|error| error.to_string())?),
-        stats: index.stats().map_err(|error| error.to_string())?,
-        disk_bytes: database_size(database),
+        revision: Some((
+            cached.version,
+            cached.index.revision().map_err(|error| error.to_string())?,
+        )),
+        stats: cached.index.stats().map_err(|error| error.to_string())?,
+        disk_bytes: database_size(&cached.key.path),
         retained_copy,
         background,
     })
@@ -379,18 +454,20 @@ fn database_size(database: &Path) -> Option<u64> {
 }
 
 fn search(
-    index: &mut Option<Index>,
-    database: &Path,
+    reader: &mut Reader,
+    directory: &Path,
+    settings: &Settings,
     query: &str,
     cancelled: &AtomicBool,
 ) -> Result<SearchResult, String> {
-    let Some(index) = get_index(index, database)? else {
+    let Some(cached) = reader.open(directory, settings)? else {
         return Ok(SearchResult {
             hits: Vec::new(),
             limited: false,
         });
     };
-    let mut hits = index
+    let mut hits = cached
+        .index
         .search_cancellable(query, RESULT_LIMIT + 1, cancelled)
         .map_err(|error| error.to_string())?;
     let limited = hits.len() > RESULT_LIMIT;
@@ -406,13 +483,20 @@ mod tests {
     fn a_first_run_search_leaves_the_unconfigured_state_directory_absent() {
         let fixture = tempfile::tempdir().unwrap();
         let directory = fixture.path().join("unconfigured");
-        let database = service::db_path_for(&directory, &Settings::default());
-        let mut index = None;
-        let stats = overview(&mut index, &directory, &database, false).unwrap();
+        let settings = Settings::default();
+        let mut reader = Reader::default();
+        let stats = overview(&mut reader, &directory, &settings, false).unwrap();
         assert_eq!(stats.stats, IndexStats::default());
         assert!(stats.revision.is_none());
         assert!(stats.disk_bytes.is_none());
-        let results = search(&mut index, &database, "name", &AtomicBool::new(false)).unwrap();
+        let results = search(
+            &mut reader,
+            &directory,
+            &settings,
+            "name",
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(results.hits.is_empty());
         assert!(!directory.exists());
     }
@@ -426,24 +510,71 @@ mod tests {
         let root = root.canonicalize().unwrap();
         service::prepare_state_dir(&directory).unwrap();
         let cancel = AtomicBool::new(false);
-        let database = service::db_path_for(&directory, &Settings::default());
+        let settings = Settings::default();
+        let database = service::db_path_for(&directory, &settings);
         let mut writer = Index::open(&database).unwrap();
         writer
             .rebuild(std::slice::from_ref(&root), &cancel)
             .unwrap();
-        let mut reader = None;
-        let before = overview(&mut reader, &directory, &database, false).unwrap();
+        let mut reader = Reader::default();
+        let before = overview(&mut reader, &directory, &settings, false).unwrap();
         let path = root.join("new-match.txt");
         std::fs::write(&path, "fixture").unwrap();
         writer
             .apply_file_changes(std::slice::from_ref(&path), &cancel)
             .unwrap();
-        let after = overview(&mut reader, &directory, &database, false).unwrap();
+        let after = overview(&mut reader, &directory, &settings, false).unwrap();
         assert_ne!(before.revision, after.revision);
         assert!(after.disk_bytes.is_some_and(|bytes| bytes > 0));
-        let found = search(&mut reader, &database, "new-match", &cancel).unwrap();
+        let found = search(&mut reader, &directory, &settings, "new-match", &cancel).unwrap();
         assert_eq!(found.hits.len(), 1);
         assert_eq!(found.hits[0].path, path);
+    }
+
+    #[test]
+    fn a_replaced_storage_marker_releases_the_reader_until_the_original_store_returns() {
+        let fixture = tempfile::tempdir().unwrap();
+        let directory = fixture.path().join("profile");
+        let storage = fixture.path().join("drive");
+        let root = fixture.path().join("search-root");
+        std::fs::create_dir(&storage).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let result_path = root.join("original-file.txt");
+        std::fs::write(&result_path, "fixture").unwrap();
+        let settings = Settings {
+            roots: vec![root],
+            index_directory: Some(storage),
+        };
+        service::save_settings(&directory, &settings).unwrap();
+        let database = service::checked_db_path_for(&directory, &settings).unwrap();
+        let cancel = AtomicBool::new(false);
+        {
+            let mut writer = Index::open(&database).unwrap();
+            writer.rebuild(&settings.roots, &cancel).unwrap();
+        }
+        let mut reader = Reader::default();
+        let before = overview(&mut reader, &directory, &settings, false)
+            .unwrap()
+            .revision
+            .unwrap();
+        let marker = database.with_file_name("store-id");
+        let original = std::fs::read(&marker).unwrap();
+        let mut replacement = original.clone();
+        replacement[0] = if replacement[0] == b'0' { b'1' } else { b'0' };
+        std::fs::write(&marker, replacement).unwrap();
+        assert!(search(&mut reader, &directory, &settings, "original", &cancel).is_err());
+        assert!(reader.cached.is_none());
+        assert!(overview(&mut reader, &directory, &settings, false).is_err());
+
+        std::fs::write(&marker, original).unwrap();
+        let after = overview(&mut reader, &directory, &settings, false)
+            .unwrap()
+            .revision
+            .unwrap();
+        assert!(after.0 > before.0);
+        let found = search(&mut reader, &directory, &settings, "original", &cancel).unwrap();
+        assert_eq!(found.hits[0].path, result_path);
     }
 
     #[test]

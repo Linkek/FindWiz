@@ -139,7 +139,12 @@ impl FindWiz {
             session.has_index_scope = self.has_index_scope();
             session.indexing = self.progress.is_some() || self.awaiting_update.is_some();
             session.opening = self.file_action_pending;
-            session.error = self.search_error.clone().or_else(|| self.error.clone());
+            session.error = self
+                .search_error
+                .as_ref()
+                .or(self.index_error.as_ref())
+                .or(self.error.as_ref())
+                .cloned();
             session.show_results(self.results.as_ref());
             session.height()
         };

@@ -318,7 +318,9 @@ impl FindWiz {
                     match result {
                         Ok(overview) => self.update_overview(*overview),
                         Err(error) => {
-                            self.index_error = Some(format!("Could not read the index. {error}"))
+                            self.overview = None;
+                            self.reset_search();
+                            self.index_error = Some(format!("Could not read the index. {error}"));
                         }
                     }
                 }
@@ -342,7 +344,9 @@ impl FindWiz {
                             self.scroll_to_selected |= previous != self.selected;
                         }
                         Err(error) => {
-                            self.search_error = Some(format!("Could not search the index. {error}"))
+                            self.results = None;
+                            self.search_error =
+                                Some(format!("Could not search the index. {error}"));
                         }
                     }
                 }
@@ -679,6 +683,12 @@ impl FindWiz {
     }
 
     fn schedule_search(&mut self, delay: Duration) {
+        self.reset_search();
+        self.due = (self.directory.is_some() && !self.query.trim().is_empty())
+            .then(|| Instant::now() + delay);
+    }
+
+    fn reset_search(&mut self) {
         if let Some(cancelled) = self.search.take() {
             cancelled.store(true, Ordering::Relaxed);
         }
@@ -688,8 +698,7 @@ impl FindWiz {
         self.results = None;
         self.search_error = None;
         self.refresh_search_pending = false;
-        self.due = (self.directory.is_some() && !self.query.trim().is_empty())
-            .then(|| Instant::now() + delay);
+        self.due = None;
     }
 
     fn open_preferences(&mut self) {
@@ -786,7 +795,12 @@ impl FindWiz {
     }
 
     fn open_path(&mut self, path: PathBuf, reveal: bool) {
-        if !self.file_action_pending {
+        if !self.file_action_pending
+            && self
+                .results
+                .as_ref()
+                .is_some_and(|results| results.hits.iter().any(|hit| hit.path == path))
+        {
             self.error = None;
             self.file_action_pending = true;
             self.workers.open_item(path, reveal);

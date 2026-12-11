@@ -63,6 +63,14 @@ pub struct Settings {
     pub index_directory: Option<PathBuf>,
 }
 
+#[derive(Default, Deserialize, Serialize)]
+struct StoredSettings {
+    #[serde(flatten)]
+    settings: Settings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index_store_id: Option<String>,
+}
+
 pub fn state_dir() -> io::Result<PathBuf> {
     if let Some(dir) = env::var_os("FINDWIZ_STATE_DIR") {
         let dir = PathBuf::from(dir);
@@ -170,37 +178,51 @@ pub fn validate_storage_destination(dir: &Path, settings: &Settings) -> io::Resu
 }
 
 pub fn checked_db_path_for(dir: &Path, settings: &Settings) -> io::Result<PathBuf> {
-    storage::existing_database_path(dir, settings)
+    checked_db_location_for(dir, settings).map(|(path, _)| path)
+}
+
+pub fn checked_db_location_for(
+    dir: &Path,
+    settings: &Settings,
+) -> io::Result<(PathBuf, Option<String>)> {
+    let stored = load_stored_settings(dir)?;
+    if stored.settings.index_directory != settings.index_directory {
+        return Err(settings_changed());
+    }
+    let path = storage::existing_database_path(dir, &stored)?;
+    Ok((path, stored.index_store_id))
 }
 
 pub fn configured_db_path(dir: &Path) -> io::Result<PathBuf> {
-    storage::existing_database_path(dir, &load_settings(dir)?)
+    storage::existing_database_path(dir, &load_stored_settings(dir)?)
 }
 
 fn open_configured_index(dir: &Path, expected: Option<&Settings>) -> Result<Index, ServiceError> {
-    let settings = load_settings(dir)?;
-    if expected.is_some_and(|expected| *expected != settings) {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "Index settings changed during refresh",
-        )
-        .into());
+    let stored = load_stored_settings(dir)?;
+    if expected.is_some_and(|expected| *expected != stored.settings) {
+        return Err(settings_changed().into());
     }
-    let path = storage::existing_database_path(dir, &settings)?;
+    let path = storage::existing_database_path(dir, &stored)?;
     let managed = path.parent().expect("index path has a parent");
     let mut index = Index::open(&path)?;
     index.exclude_directory(dir)?;
-    if settings.index_directory.is_some() {
+    if stored.settings.index_directory.is_some() {
         index.exclude_directory(managed)?;
     }
     Ok(index)
 }
 
 pub fn load_settings(dir: &Path) -> io::Result<Settings> {
+    load_stored_settings(dir).map(|stored| stored.settings)
+}
+
+fn load_stored_settings(dir: &Path) -> io::Result<StoredSettings> {
     match fs::read(settings_path(dir)) {
         Ok(data) => {
-            let settings: Settings = serde_json::from_slice(&data).map_err(io::Error::other)?;
-            if settings
+            let mut stored: StoredSettings =
+                serde_json::from_slice(&data).map_err(io::Error::other)?;
+            if stored
+                .settings
                 .index_directory
                 .as_deref()
                 .is_some_and(|p| !p.is_absolute())
@@ -209,9 +231,12 @@ pub fn load_settings(dir: &Path) -> io::Result<Settings> {
                     "The configured index folder must be an absolute path",
                 ));
             }
-            Ok(settings)
+            if stored.settings.index_directory.is_none() {
+                stored.index_store_id = None;
+            }
+            Ok(stored)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(StoredSettings::default()),
         Err(error) => Err(error),
     }
 }
@@ -248,21 +273,37 @@ fn save_checked(dir: &Path, expected: Option<&Settings>, settings: &Settings) ->
             "Another process is changing FindWiz settings",
         )
     })?;
-    let current = load_settings(dir)?;
-    if expected.is_some_and(|expected| *expected != current) {
-        return Err(io::Error::other(
-            "FindWiz settings changed. Reopen Settings and try again.",
-        ));
+    let current = load_stored_settings(dir)?;
+    if expected.is_some_and(|expected| *expected != current.settings) {
+        return Err(settings_changed());
     }
-    if current.index_directory != settings.index_directory {
+    if current.settings.index_directory != settings.index_directory {
         let _writer = lock_writer(dir)?;
         return storage::relocate(dir, &current, settings);
     }
-    write_settings_file(dir, settings)
+    if settings.index_directory.is_some() {
+        storage::existing_database_path(dir, &current)?;
+    }
+    write_settings_file(dir, settings, current.index_store_id)
 }
 
-fn write_settings_file(dir: &Path, settings: &Settings) -> io::Result<()> {
-    let data = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
+fn settings_changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "FindWiz settings changed. Reopen Settings and try again.",
+    )
+}
+
+fn write_settings_file(
+    dir: &Path,
+    settings: &Settings,
+    index_store_id: Option<String>,
+) -> io::Result<()> {
+    let data = serde_json::to_vec_pretty(&StoredSettings {
+        settings: settings.clone(),
+        index_store_id,
+    })
+    .map_err(io::Error::other)?;
     write_atomic(&settings_path(dir), &data)
 }
 

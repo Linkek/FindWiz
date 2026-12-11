@@ -1,5 +1,5 @@
 use std::fs::{self, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -7,24 +7,38 @@ use std::time::{Duration, SystemTime};
 
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 
-use super::{Settings, db_path_for, load_settings, write_atomic, write_settings_file};
+use super::{
+    Settings, StoredSettings, db_path_for, load_stored_settings, write_atomic, write_settings_file,
+};
 use crate::index::Index;
 use crate::index::boundary::Mounts;
 use crate::native_paths::Encoded;
 
 const SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 const RETAINED_COPY: &str = "retained-index.json";
+const STORE_ID: &str = "store-id";
 
 /// Writers may initialize the default store but must never recreate a missing
 /// custom store. An unavailable mount can otherwise look like an empty folder.
-pub(super) fn existing_database_path(dir: &Path, settings: &Settings) -> io::Result<PathBuf> {
-    resolve_database_path(dir, settings, Store::Existing)
+pub(super) fn existing_database_path(dir: &Path, stored: &StoredSettings) -> io::Result<PathBuf> {
+    let path = resolve_database_path(dir, &stored.settings, Store::Existing).map_err(|error| {
+        if stored.settings.index_directory.is_some() && error.kind() == io::ErrorKind::NotFound {
+            return io::Error::new(
+                error.kind(),
+                format!("{error}. Reconnect the drive containing the original FindWiz index."),
+            );
+        }
+        error
+    })?;
+    validate_store(&path, stored)?;
+    Ok(path)
 }
 
 pub(super) fn validate_storage_destination(dir: &Path, settings: &Settings) -> io::Result<()> {
     let destination = resolve_database_path(dir, settings, Store::Probe)?;
-    let current = load_settings(dir)?;
+    let current = load_stored_settings(dir)?;
     if existing_database_path(dir, &current).is_ok_and(|source| source == destination) {
         return Ok(());
     }
@@ -32,16 +46,18 @@ pub(super) fn validate_storage_destination(dir: &Path, settings: &Settings) -> i
 }
 
 /// The caller holds the profile's writer lock through publication and cleanup.
-pub(super) fn relocate(dir: &Path, current: &Settings, next: &Settings) -> io::Result<()> {
+pub(super) fn relocate(dir: &Path, current: &StoredSettings, next: &Settings) -> io::Result<()> {
     let source = existing_database_path(dir, current)?;
     let destination = resolve_database_path(dir, next, Store::Create)?;
     if source == destination {
-        return write_settings_file(dir, next);
+        return write_settings_file(dir, next, current.index_store_id.clone());
     }
 
     validate_destination(&destination, next.index_directory.is_some())?;
     let source_stamp = SourceStamp::read(&source)?;
-    if source_stamp.is_none() && (current.index_directory.is_some() || has_sidecars(&source)?) {
+    if source_stamp.is_none()
+        && (current.settings.index_directory.is_some() || has_sidecars(&source)?)
+    {
         return Err(unavailable(&source));
     }
 
@@ -70,36 +86,155 @@ pub(super) fn relocate(dir: &Path, current: &Settings, next: &Settings) -> io::R
         undo
     };
 
+    let mut store_marker = new_store_id(&destination, next)?;
     OpenOptions::new()
         .read(true)
         .write(true)
         .open(&destination)?
         .sync_all()?;
     sync_directory(destination.parent().expect("database parent"))?;
-    write_settings_file(dir, next)?;
+    if file_identity(&destination)? != Some(undo.identity)
+        || store_marker.as_ref().is_some_and(|(id, guard)| {
+            !read_store_id(&guard.path).is_ok_and(|current| current == *id)
+        })
+    {
+        return Err(unavailable(&destination));
+    }
+    let id = store_marker.as_ref().map(|(id, _)| id.clone());
+    write_settings_file(dir, next, id)?;
     // The configuration now points at the verified destination. Any cleanup
     // failure after this point must preserve it and must not report a rollback.
     undo.published = true;
+    if let Some((_, marker)) = &mut store_marker {
+        marker.published = true;
+    }
 
     if let Some(stamp) = source_stamp {
         let safely_removed = source_revision_unchanged
             && sync_directory(dir).is_ok()
+            && validate_store(&source, current).is_ok()
             && retire_source(&source, &stamp).unwrap_or(false);
-        if !safely_removed && let Ok(note) = serde_json::to_vec(&Encoded::from_path(&source)) {
-            let _ = write_atomic(&dir.join(RETAINED_COPY), &note);
+        if safely_removed {
+            if let Some(expected) = &current.index_store_id {
+                let marker = marker_path(&source);
+                if read_store_id(&marker).is_ok_and(|actual| actual == *expected) {
+                    let _ = fs::remove_file(marker);
+                }
+            }
+        } else if let Ok(Some(current)) = file_stamp(&source)
+            && current.identity == stamp.database.identity
+        {
+            let note = RetainedIndex {
+                path: Encoded::from_path(&source),
+                file: current,
+            };
+            if let Ok(data) = serde_json::to_vec(&note) {
+                let _ = write_atomic(&dir.join(RETAINED_COPY), &data);
+            }
         }
     }
     Ok(())
 }
 
 pub(super) fn retained_copy(dir: &Path) -> io::Result<Option<PathBuf>> {
-    match fs::read(dir.join(RETAINED_COPY)) {
-        Ok(data) => serde_json::from_slice::<Encoded>(&data)
-            .map(|path| Some(path.into_path()))
-            .map_err(io::Error::other),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    let data = match fs::read(dir.join(RETAINED_COPY)) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // Older notes recorded only a path and cannot establish the file's identity.
+    let Ok(note) = serde_json::from_slice::<RetainedIndex>(&data) else {
+        return Ok(None);
+    };
+    let path = note.path.into_path();
+    let current = load_stored_settings(dir)?;
+    let active = db_path_for(dir, &current.settings);
+    let active_is_retained = active == path
+        || resolve_database_path(dir, &current.settings, Store::Probe).is_ok_and(|resolved| {
+            resolved == path || file_identity(&resolved).ok().flatten() == Some(note.file.identity)
+        });
+    if active_is_retained || file_stamp(&path).ok().flatten().as_ref() != Some(&note.file) {
+        Ok(None)
+    } else {
+        Ok(Some(path))
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct RetainedIndex {
+    path: Encoded,
+    file: FileStamp,
+}
+
+fn marker_path(database: &Path) -> PathBuf {
+    database.with_file_name(STORE_ID)
+}
+
+fn validate_store(database: &Path, stored: &StoredSettings) -> io::Result<()> {
+    if stored.settings.index_directory.is_none() {
+        return Ok(());
+    }
+    let matches = stored.index_store_id.as_ref().is_some_and(|expected| {
+        valid_store_id(expected)
+            && read_store_id(&marker_path(database)).is_ok_and(|actual| actual == *expected)
+    });
+    if !matches {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "The configured index storage does not match this FindWiz profile: {}. Reconnect the drive containing the original FindWiz index.",
+                database.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_store_id(token: &str) -> bool {
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn read_store_id(path: &Path) -> io::Result<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid FindWiz store marker",
+        ));
+    }
+    let mut contents = String::new();
+    fs::File::open(path)?
+        .take(35)
+        .read_to_string(&mut contents)?;
+    let token = contents.trim_end_matches(['\r', '\n']);
+    if !valid_store_id(token) || contents.len() > 34 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid FindWiz store marker",
+        ));
+    }
+    Ok(token.to_owned())
+}
+
+fn new_store_id(database: &Path, settings: &Settings) -> io::Result<Option<(String, Rollback)>> {
+    if settings.index_directory.is_none() {
+        return Ok(None);
+    }
+    let temporary_db = Connection::open_in_memory().map_err(io::Error::other)?;
+    let token: String = temporary_db
+        .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+        .map_err(io::Error::other)?;
+    let path = marker_path(database);
+    let mut marker = tempfile::NamedTempFile::new_in(path.parent().expect("store parent"))?;
+    marker.write_all(token.as_bytes())?;
+    marker.as_file().sync_all()?;
+    marker
+        .persist_noclobber(&path)
+        .map_err(|error| error.error)?;
+    Ok(Some((token, Rollback::new(&path)?)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -270,7 +405,7 @@ fn is_link(metadata: &Metadata) -> bool {
 
 type Identity = (u64, u64);
 
-#[derive(PartialEq, Eq)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 struct FileStamp {
     identity: Identity,
     len: u64,
@@ -453,7 +588,9 @@ impl Drop for Rollback {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::{configured_db_path, save_settings, settings_path};
+    use crate::service::{
+        configured_db_path, load_settings, refresh_once, save_settings, settings_path,
+    };
 
     fn indexed_fixture() -> (tempfile::TempDir, PathBuf, Settings) {
         let fixture = tempfile::tempdir().unwrap();
@@ -558,9 +695,14 @@ mod tests {
         };
         fs::remove_file(settings_path(&state)).unwrap();
         fs::create_dir(settings_path(&state)).unwrap();
-        assert!(relocate(&state, &settings, &next).is_err());
+        let current = StoredSettings {
+            settings,
+            index_store_id: None,
+        };
+        assert!(relocate(&state, &current, &next).is_err());
         assert!(source.is_file());
         assert!(!db_path_for(&state, &next).exists());
+        assert!(!marker_path(&db_path_for(&state, &next)).exists());
         assert_eq!(
             Index::open_read_only(&source)
                 .unwrap()
@@ -635,5 +777,138 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert_eq!(load_settings(&state).unwrap(), next);
+    }
+
+    #[test]
+    fn a_valid_store_on_a_different_medium_does_not_match_the_profile() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("first-profile");
+        let second_state = fixture.path().join("second-profile");
+        let mounted = fixture.path().join("mounted");
+        let first = fixture.path().join("first-volume");
+        let second = fixture.path().join("second-volume");
+        fs::create_dir(&mounted).unwrap();
+        fs::create_dir(&second).unwrap();
+        let original = Settings {
+            index_directory: Some(mounted.clone()),
+            ..Settings::default()
+        };
+        let foreign_settings = Settings {
+            index_directory: Some(second.clone()),
+            ..Settings::default()
+        };
+        save_settings(&state, &original).unwrap();
+        save_settings(&second_state, &foreign_settings).unwrap();
+        let first_id = load_stored_settings(&state)
+            .unwrap()
+            .index_store_id
+            .unwrap();
+        let second_id = load_stored_settings(&second_state)
+            .unwrap()
+            .index_store_id
+            .unwrap();
+        assert_ne!(first_id, second_id);
+
+        fs::rename(&mounted, &first).unwrap();
+        fs::rename(&second, &mounted).unwrap();
+        let foreign = db_path_for(&state, &original);
+        let foreign_bytes = fs::read(&foreign).unwrap();
+        let profile_bytes = fs::read(settings_path(&state)).unwrap();
+        let edited = Settings {
+            roots: vec![fixture.path().to_owned()],
+            ..original.clone()
+        };
+        assert_eq!(
+            configured_db_path(&state).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(refresh_once(&state, &[], &AtomicBool::new(false)).is_err());
+        assert!(save_settings(&state, &edited).is_err());
+        assert!(save_settings(&state, &Settings::default()).is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), foreign_bytes);
+        assert!(!has_sidecars(&foreign).unwrap());
+        assert_eq!(fs::read(settings_path(&state)).unwrap(), profile_bytes);
+
+        fs::rename(&mounted, &second).unwrap();
+        fs::rename(&first, &mounted).unwrap();
+        save_settings(&state, &edited).unwrap();
+        assert_eq!(
+            load_stored_settings(&state).unwrap().index_store_id,
+            Some(first_id.clone())
+        );
+        assert_eq!(read_store_id(&marker_path(&foreign)).unwrap(), first_id);
+        let defaults = Settings {
+            index_directory: None,
+            ..edited.clone()
+        };
+        save_settings(&state, &defaults).unwrap();
+        assert!(
+            load_stored_settings(&state)
+                .unwrap()
+                .index_store_id
+                .is_none()
+        );
+        assert!(!marker_path(&foreign).exists());
+        save_settings(&state, &edited).unwrap();
+        assert_ne!(
+            load_stored_settings(&state).unwrap().index_store_id,
+            Some(first_id)
+        );
+    }
+
+    #[test]
+    fn a_missing_identity_is_never_adopted() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("profile");
+        let settings = Settings {
+            index_directory: Some(fixture.path().to_owned()),
+            ..Settings::default()
+        };
+        save_settings(&state, &settings).unwrap();
+        let path = db_path_for(&state, &settings);
+        let marker = marker_path(&path);
+        let id = fs::read(&marker).unwrap();
+        fs::remove_file(&marker).unwrap();
+        assert!(configured_db_path(&state).is_err());
+        assert!(save_settings(&state, &settings).is_err());
+        assert!(!marker.exists());
+
+        fs::write(&marker, id).unwrap();
+        write_settings_file(&state, &settings, None).unwrap();
+        assert!(configured_db_path(&state).is_err());
+        assert!(save_settings(&state, &settings).is_err());
+        assert!(
+            load_stored_settings(&state)
+                .unwrap()
+                .index_store_id
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn retained_note_only_reports_a_distinct_unchanged_file() {
+        let (fixture, state, _) = indexed_fixture();
+        let active = configured_db_path(&state).unwrap();
+        let note = |path: &Path| {
+            let record = RetainedIndex {
+                path: Encoded::from_path(path),
+                file: file_stamp(path).unwrap().unwrap(),
+            };
+            fs::write(
+                state.join(RETAINED_COPY),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        };
+        note(&active);
+        assert!(retained_copy(&state).unwrap().is_none());
+        let old = fixture.path().join("old.sqlite");
+        fs::write(&old, b"retired").unwrap();
+        note(&old);
+        assert_eq!(retained_copy(&state).unwrap(), Some(old.clone()));
+        fs::rename(&old, fixture.path().join("retired.sqlite")).unwrap();
+        assert!(retained_copy(&state).unwrap().is_none());
+        fs::write(&old, b"retired").unwrap();
+        assert!(retained_copy(&state).unwrap().is_none());
     }
 }
