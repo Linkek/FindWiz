@@ -213,16 +213,29 @@ impl Workers {
     }
 }
 
-fn get_index<'a>(index: &'a mut Option<Index>, directory: &Path) -> Result<&'a Index, String> {
+fn get_index<'a>(
+    index: &'a mut Option<Index>,
+    directory: &Path,
+) -> Result<Option<&'a Index>, String> {
     if index.is_none() {
-        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        *index = Some(Index::open(&service::db_path(directory)).map_err(|error| error.to_string())?);
+        let path = service::db_path(directory);
+        if path.try_exists().map_err(|error| error.to_string())? {
+            *index = Some(Index::open_read_only(&path).map_err(|error| error.to_string())?);
+        }
     }
-    Ok(index.as_ref().expect("the search connection has opened"))
+    Ok(index.as_ref())
 }
 
 fn overview(index: &mut Option<Index>, directory: &Path) -> Result<Overview, String> {
-    let index = get_index(index, directory)?;
+    let Some(index) = get_index(index, directory)? else {
+        return Ok(Overview {
+            stats: IndexStats {
+                roots: 0,
+                entries: 0,
+            },
+            roots: Vec::new(),
+        });
+    };
     Ok(Overview {
         stats: index.stats().map_err(|error| error.to_string())?,
         roots: index.roots().map_err(|error| error.to_string())?,
@@ -235,7 +248,13 @@ fn search(
     query: &str,
     cancelled: &AtomicBool,
 ) -> Result<SearchResult, String> {
-    let mut hits = get_index(index, directory)?
+    let Some(index) = get_index(index, directory)? else {
+        return Ok(SearchResult {
+            hits: Vec::new(),
+            limited: false,
+        });
+    };
+    let mut hits = index
         .search_cancellable(query, RESULT_LIMIT + 1, cancelled)
         .map_err(|error| error.to_string())?;
     let limited = hits.len() > RESULT_LIMIT;

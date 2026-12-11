@@ -12,7 +12,9 @@ pub fn login_state() -> io::Result<bool> {
 
 pub fn set_login_startup(enabled: bool, executable: &Path) -> io::Result<()> {
     if enabled && (!executable.is_absolute() || !executable.is_file()) {
-        return Err(io::Error::other("Could not locate the FindWiz desktop executable."));
+        return Err(io::Error::other(
+            "Could not locate the FindWiz desktop executable.",
+        ));
     }
     platform::configure(enabled, executable)
 }
@@ -22,7 +24,10 @@ mod platform {
     use super::*;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStrExt;
-    use winreg::{RegKey, enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE}};
+    use winreg::{
+        RegKey,
+        enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE},
+    };
 
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -62,7 +67,9 @@ mod platform {
         command.push("\" ");
         command.push(BACKGROUND);
         if command.encode_wide().count() > 260 {
-            return Err(io::Error::other("The FindWiz executable path is too long for Windows sign-in startup."));
+            return Err(io::Error::other(
+                "The FindWiz executable path is too long for Windows sign-in startup.",
+            ));
         }
         Ok(command)
     }
@@ -102,7 +109,9 @@ mod platform {
         let text = executable
             .to_str()
             .filter(|text| !text.chars().any(char::is_control))
-            .ok_or_else(|| io::Error::other("The FindWiz executable path cannot be stored for login startup."))?;
+            .ok_or_else(|| {
+                io::Error::other("The FindWiz executable path cannot be stored for login startup.")
+            })?;
         let content = registration(text);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -126,8 +135,12 @@ mod platform {
 
     #[cfg(target_os = "macos")]
     fn registration(executable: &str) -> String {
-        let escaped = executable.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+        let escaped = executable
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -139,7 +152,8 @@ mod platform {
     <true/>
 </dict>
 </plist>
-"#)
+"#
+        )
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -158,7 +172,9 @@ mod platform {
             }
         }
         let escaped = quoted.replace('\\', "\\\\");
-        format!("[Desktop Entry]\nType=Application\nName=FindWiz background index\nExec=\"{escaped}\" {BACKGROUND}\nTerminal=false\n")
+        format!(
+            "[Desktop Entry]\nType=Application\nName=FindWiz background index\nExec=\"{escaped}\" {BACKGROUND}\nTerminal=false\n"
+        )
     }
 
     #[cfg(all(test, not(target_os = "macos")))]

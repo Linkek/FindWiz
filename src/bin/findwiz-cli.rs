@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use findwiz::index::{EntryKind, Index, RebuildReport};
 use findwiz::service::{self, ServiceError, Settings};
 
-const HELP: &str = "+FindWiz searches a local filename index.
+const HELP: &str = "FindWiz searches a local filename index.
 
 Usage: findwiz-cli [--json] [--state-dir DIR] COMMAND
 
@@ -29,7 +29,6 @@ Pass -- before arguments that start with a hyphen.";
 
 #[derive(Default)]
 struct Options {
-    json: bool,
     state: Option<PathBuf>,
     limit: Option<usize>,
     args: Vec<OsString>,
@@ -44,7 +43,10 @@ struct Output {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let json = args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--json");
+    let json = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
     match parse(args).and_then(|options| run(&options)) {
         Ok(Some(output)) => {
             let result = if json {
@@ -85,7 +87,6 @@ fn parse(args: Vec<OsString>) -> Result<Options, ServiceError> {
                     continue;
                 }
                 Some("--json") => {
-                    options.json = true;
                     continue;
                 }
                 Some("--help" | "-h") => {
@@ -97,7 +98,8 @@ fn parse(args: Vec<OsString>) -> Result<Options, ServiceError> {
                     continue;
                 }
                 Some("--state-dir") => {
-                    let path = PathBuf::from(args.next().ok_or("--state-dir requires a directory")?);
+                    let path =
+                        PathBuf::from(args.next().ok_or("--state-dir requires a directory")?);
                     if !path.is_absolute() {
                         return Err("--state-dir requires an absolute directory".into());
                     }
@@ -138,7 +140,9 @@ fn run(options: &Options) -> Result<Option<Output>, ServiceError> {
             text: HELP.to_owned(),
         }));
     }
-    let command = options.args[0].to_str().ok_or("Expected a FindWiz command. See --help.")?;
+    let command = options.args[0]
+        .to_str()
+        .ok_or("Expected a FindWiz command. See --help.")?;
     let args = &options.args[1..];
     if options.limit.is_some() && command != "search" {
         return Err("--limit is only for search".into());
@@ -156,8 +160,14 @@ fn run(options: &Options) -> Result<Option<Output>, ServiceError> {
     let cancel = AtomicBool::new(false);
     let output = match command {
         "index" if !args.is_empty() => {
-            let roots = service::resolve_roots(&args.iter().map(PathBuf::from).collect::<Vec<_>>())?;
-            service::save_settings(&dir, &Settings { roots: roots.clone() })?;
+            let roots =
+                service::resolve_roots(&args.iter().map(PathBuf::from).collect::<Vec<_>>())?;
+            service::save_settings(
+                &dir,
+                &Settings {
+                    roots: roots.clone(),
+                },
+            )?;
             report(service::refresh_once(&dir, &roots, &cancel)?)
         }
         "rebuild" if args.is_empty() => {
@@ -165,7 +175,9 @@ fn run(options: &Options) -> Result<Option<Output>, ServiceError> {
             report(service::refresh_once(&dir, &settings.roots, &cancel)?)
         }
         "search" if args.len() == 1 => {
-            let query = args[0].to_str().ok_or("Search queries must be valid Unicode text.")?;
+            let query = args[0]
+                .to_str()
+                .ok_or("Search queries must be valid Unicode text.")?;
             search(&dir, query, options.limit.unwrap_or(100))?
         }
         "roots" if args.is_empty() => roots(&service::load_settings(&dir)?.roots),
@@ -175,7 +187,11 @@ fn run(options: &Options) -> Result<Option<Output>, ServiceError> {
             service::run_background(&dir, &cancel)?;
             return Ok(None);
         }
-        _ => return Err(format!("Unknown command or invalid arguments for {command}. See --help.").into()),
+        _ => {
+            return Err(
+                format!("Unknown command or invalid arguments for {command}. See --help.").into(),
+            );
+        }
     };
     Ok(Some(output))
 }
@@ -183,7 +199,11 @@ fn run(options: &Options) -> Result<Option<Output>, ServiceError> {
 fn roots(paths: &[PathBuf]) -> Output {
     Output {
         data: json!({"roots": paths.iter().map(|path| path_json(path)).collect::<Vec<_>>() }),
-        text: paths.iter().map(|path| safe_text(&path.to_string_lossy())).collect::<Vec<_>>().join("\n"),
+        text: paths
+            .iter()
+            .map(|path| safe_text(&path.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
@@ -191,7 +211,7 @@ fn status(dir: &Path) -> Result<Output, ServiceError> {
     let settings = service::load_settings(dir)?;
     let db = service::db_path(dir);
     let (indexed_roots, entries) = if db.try_exists()? {
-        let stats = Index::open(&db)?.stats()?;
+        let stats = Index::open_read_only(&db)?.stats()?;
         (stats.roots, stats.entries)
     } else {
         (0, 0)
@@ -236,7 +256,7 @@ fn report(report: RebuildReport) -> Output {
 fn search(dir: &Path, query: &str, limit: usize) -> Result<Output, ServiceError> {
     let db = service::db_path(dir);
     let hits = if db.try_exists()? {
-        Index::open(&db)?.search(query, limit)?
+        Index::open_read_only(&db)?.search(query, limit)?
     } else {
         Vec::new()
     };
@@ -254,7 +274,11 @@ fn search(dir: &Path, query: &str, limit: usize) -> Result<Output, ServiceError>
         })
         .collect();
     Ok(Output {
-        text: hits.iter().map(|hit| safe_text(&hit.path.to_string_lossy())).collect::<Vec<_>>().join("\n"),
+        text: hits
+            .iter()
+            .map(|hit| safe_text(&hit.path.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join("\n"),
         data: json!({"results": data}),
     })
 }
@@ -279,23 +303,41 @@ fn path_json(path: &Path) -> Value {
 fn startup(options: &Options, args: &[OsString]) -> Result<Output, ServiceError> {
     match args {
         [arg] if arg == "status" => (),
-        [arg] if arg == "enable" && options.state.is_none() && std::env::var_os("FINDWIZ_STATE_DIR").is_none() => {
-            let cli = std::env::current_exe()?.canonicalize()?;
-            let gui = cli.with_file_name(format!("findwiz{}", std::env::consts::EXE_SUFFIX));
+        [arg]
+            if arg == "enable"
+                && options.state.is_none()
+                && std::env::var_os("FINDWIZ_STATE_DIR").is_none() =>
+        {
+            let cli = std::env::current_exe()?;
+            let filename = format!("findwiz{}", std::env::consts::EXE_SUFFIX);
+            let mut gui = cli.with_file_name(&filename);
+            if !gui.is_file() {
+                gui = cli.canonicalize()?.with_file_name(filename);
+            }
             service::set_login_startup(true, &gui)?;
         }
-        [arg] if arg == "disable" && options.state.is_none() && std::env::var_os("FINDWIZ_STATE_DIR").is_none() => {
+        [arg]
+            if arg == "disable"
+                && options.state.is_none()
+                && std::env::var_os("FINDWIZ_STATE_DIR").is_none() =>
+        {
             service::set_login_startup(false, Path::new(""))?;
         }
         [arg] if arg == "enable" || arg == "disable" => {
-            return Err("Sign-in startup can only be changed when using the default state directory.".into());
+            return Err(
+                "Sign-in startup can only be changed when using the default state directory."
+                    .into(),
+            );
         }
         _ => return Err("Expected startup status, enable, or disable.".into()),
     }
     let enabled = service::login_state()?;
     Ok(Output {
         data: json!({"enabled": enabled}),
-        text: format!("Sign-in startup is {}.", if enabled { "enabled" } else { "disabled" }),
+        text: format!(
+            "Sign-in startup is {}.",
+            if enabled { "enabled" } else { "disabled" }
+        ),
     })
 }
 
@@ -307,7 +349,9 @@ fn windows_search(args: &[OsString]) -> Result<Output, ServiceError> {
     match action.to_str() {
         Some("status") => (),
         Some("include") => findwiz::windows_search::include_folder(&path)?,
-        _ => return Err("Expected windows-search status DIR or windows-search include DIR.".into()),
+        _ => {
+            return Err("Expected windows-search status DIR or windows-search include DIR.".into());
+        }
     }
     let included = findwiz::windows_search::folder_included(&path)?;
     Ok(Output {
@@ -321,7 +365,15 @@ fn windows_search(args: &[OsString]) -> Result<Output, ServiceError> {
 }
 
 fn safe_text(text: &str) -> String {
-    text.chars().flat_map(char::escape_debug).collect()
+    let mut output = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_control() {
+            output.extend(character.escape_debug());
+        } else {
+            output.push(character);
+        }
+    }
+    output
 }
 
 #[cfg(test)]
@@ -330,11 +382,22 @@ mod tests {
 
     #[test]
     fn options_work_before_or_after_the_command_and_respect_literal_arguments() {
-        let options = parse(["--json", "search", "--limit", "3", "--", "-target"].map(Into::into).to_vec()).unwrap();
-        assert!(options.json);
+        let options = parse(
+            ["--json", "search", "--limit", "3", "--", "-target"]
+                .map(Into::into)
+                .to_vec(),
+        )
+        .unwrap();
         assert_eq!(options.limit, Some(3));
         assert_eq!(options.args, ["search", "-target"]);
-        assert!(parse(["search", "target", "--limit", "0"].map(Into::into).to_vec()).is_err());
+        assert!(
+            parse(
+                ["search", "target", "--limit", "0"]
+                    .map(Into::into)
+                    .to_vec()
+            )
+            .is_err()
+        );
     }
 
     #[test]

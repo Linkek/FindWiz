@@ -84,6 +84,7 @@ h2 { font-size: clamp(2.3rem, 4.35vw, 3.9rem); letter-spacing: -.055em; }
 .feature:last-child { padding-bottom: 0; }
 .feature h3 { font-size: 1.14rem; letter-spacing: -.025em; }
 .feature p { color: var(--muted); font-size: .94rem; margin-top: .45rem; max-width: 37rem; }
+.feature a { display: inline-block; margin-top: .5rem; color: var(--accent); font-size: .86rem; }
 .feature-icon { margin: .15rem 0 0 2px; }
 .feature-icon.folder { margin-top: .35rem; }
 .refresh-icon { color: var(--accent); font-size: 1.45rem; line-height: .8; }

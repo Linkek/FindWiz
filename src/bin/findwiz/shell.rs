@@ -30,7 +30,9 @@ fn show_native(path: &Path, reveal: bool) -> io::Result<()> {
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
-    use windows_sys::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW};
+    use windows_sys::Win32::UI::Shell::{
+        SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows_sys::w;
 
@@ -43,7 +45,8 @@ fn show_native(path: &Path, reveal: bool) -> io::Result<()> {
         }
         let result = if reveal {
             let mut item = null_mut();
-            let mut status = SHParseDisplayName(path.as_ptr(), null_mut(), &mut item, 0, null_mut());
+            let mut status =
+                SHParseDisplayName(path.as_ptr(), null_mut(), &mut item, 0, null_mut());
             if status >= 0 {
                 status = SHOpenFolderAndSelectItems(item, 0, null(), 0);
             }
@@ -129,7 +132,9 @@ fn show_native(path: &Path, reveal: bool) -> io::Result<()> {
     {
         Ok(())
     } else {
-        Err(io::Error::other("The desktop could not open this location."))
+        Err(io::Error::other(
+            "The desktop could not open this location.",
+        ))
     }
 }
 

@@ -18,7 +18,7 @@ use notify::event::ModifyKind;
 use notify::{Config, EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
-use crate::index::{Index, RebuildReport};
+use crate::index::{FileChanges, Index, RebuildReport};
 
 pub use startup::{login_state, set_login_startup};
 
@@ -28,6 +28,7 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const WATCH_DELAY: Duration = Duration::from_secs(2);
 const SETTINGS_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
+const MAX_PENDING_PATHS: usize = 4_096;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -40,7 +41,9 @@ pub fn state_dir() -> io::Result<PathBuf> {
     if let Some(dir) = env::var_os("FINDWIZ_STATE_DIR") {
         let dir = PathBuf::from(dir);
         if !dir.is_absolute() {
-            return Err(io::Error::other("FINDWIZ_STATE_DIR must be an absolute path."));
+            return Err(io::Error::other(
+                "FINDWIZ_STATE_DIR must be an absolute path.",
+            ));
         }
         return Ok(dir);
     }
@@ -70,7 +73,9 @@ fn default_state_dir() -> io::Result<PathBuf> {
 
 #[cfg(not(all(unix, target_os = "macos")))]
 fn absolute_env(key: &str) -> Option<PathBuf> {
-    env::var_os(key).map(PathBuf::from).filter(|path| path.is_absolute())
+    env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
 }
 
 fn home_dir() -> io::Result<PathBuf> {
@@ -83,12 +88,19 @@ pub fn suggested_roots() -> Vec<PathBuf> {
     let Ok(home) = home_dir() else {
         return Vec::new();
     };
-    ["Documents", "Desktop", "Downloads", "Pictures", "Music", "Videos"]
-        .into_iter()
-        .map(|name| home.join(name))
-        .chain([home.clone()])
-        .filter(|path| path.is_dir())
-        .collect()
+    [
+        "Documents",
+        "Desktop",
+        "Downloads",
+        "Pictures",
+        "Music",
+        "Videos",
+    ]
+    .into_iter()
+    .map(|name| home.join(name))
+    .chain([home.clone()])
+    .filter(|path| path.is_dir())
+    .collect()
 }
 
 pub fn resolve_roots(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
@@ -98,7 +110,10 @@ pub fn resolve_roots(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
         if !path.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Index root is unavailable or is not a directory: {}", path.display()),
+                format!(
+                    "Index root is unavailable or is not a directory: {}",
+                    path.display()
+                ),
             ));
         }
         if !resolved.contains(&path) {
@@ -135,7 +150,9 @@ pub fn save_settings(dir: &Path, settings: &Settings) -> io::Result<()> {
 
 pub fn prepare_state_dir(dir: &Path) -> io::Result<()> {
     if !dir.is_absolute() {
-        return Err(io::Error::other("The FindWiz state directory must be absolute."));
+        return Err(io::Error::other(
+            "The FindWiz state directory must be absolute.",
+        ));
     }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -148,7 +165,9 @@ pub fn prepare_state_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| io::Error::other("No parent directory."))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("No parent directory."))?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(content)?;
     temp.as_file().sync_all()?;
@@ -165,7 +184,9 @@ fn lock(dir: &Path, name: &str) -> io::Result<Option<File>> {
         .open(dir.join(name))?;
     match FileExt::try_lock_exclusive(&file) {
         Ok(()) => Ok(Some(file)),
-        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
@@ -183,13 +204,18 @@ pub fn refresh_once(
     cancel: &AtomicBool,
 ) -> Result<RebuildReport, ServiceError> {
     let _lock = lock_writer(dir)?;
-    Ok(Index::open(&db_path(dir))?.rebuild(roots, cancel)?)
+    let mut index = Index::open(&db_path(dir))?;
+    index.exclude_directory(dir)?;
+    Ok(index.rebuild(roots, cancel)?)
 }
 
 fn lock_writer(dir: &Path) -> io::Result<File> {
     prepare_state_dir(dir)?;
     lock(dir, "index-writer.lock")?.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::WouldBlock, "Another FindWiz refresh is in progress.")
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Another FindWiz refresh is in progress.",
+        )
     })
 }
 
@@ -197,6 +223,15 @@ fn lock_writer(dir: &Path) -> io::Result<File> {
 struct Pending {
     all: bool,
     roots: BTreeSet<PathBuf>,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl Pending {
+    fn reconcile(&mut self) {
+        self.all = true;
+        self.paths.clear();
+        self.roots.clear();
+    }
 }
 
 fn watch_key(path: &Path) -> PathBuf {
@@ -220,10 +255,13 @@ fn record_event(
     roots: &[(PathBuf, PathBuf)],
     pending: &mut Pending,
 ) -> bool {
+    if pending.all {
+        return false;
+    }
     let event = match event {
         Ok(event) if !event.need_rescan() && !event.paths.is_empty() => event,
         _ => {
-            pending.all = true;
+            pending.reconcile();
             return true;
         }
     };
@@ -237,20 +275,22 @@ fn record_event(
     }
     let mut changed = false;
     for path in event.paths {
-        let path = watch_key(&path);
-        if states.iter().any(|state| path.starts_with(state)) {
+        let key = watch_key(&path);
+        if states.iter().any(|state| key.starts_with(state)) {
             continue;
         }
         changed = true;
         let mut matched = false;
-        for (root, key) in roots {
-            if path.starts_with(key) || key.starts_with(&path) {
+        for (root, root_key) in roots {
+            if key.starts_with(root_key) || root_key.starts_with(&key) {
                 pending.roots.insert(root.clone());
                 matched = true;
             }
         }
-        if !matched {
-            pending.all = true;
+        pending.paths.insert(path);
+        if !matched || pending.paths.len() > MAX_PENDING_PATHS {
+            pending.reconcile();
+            break;
         }
     }
     changed
@@ -269,7 +309,10 @@ fn start_watcher(
     if let Ok(physical) = fs::canonicalize(state) {
         states.push(watch_key(&physical));
     }
-    let watched: Vec<_> = roots.iter().map(|root| (root.clone(), watch_key(root))).collect();
+    let watched: Vec<_> = roots
+        .iter()
+        .map(|root| (root.clone(), watch_key(root)))
+        .collect();
     let pending = Arc::clone(pending);
     let changed = changed.clone();
     let mut watcher = match notify::RecommendedWatcher::new(
@@ -303,15 +346,15 @@ pub fn run_login_background(dir: &Path, cancel: &AtomicBool) -> Result<(), Servi
     run_background_inner(dir, cancel, true)
 }
 
-fn refresh_changed_roots(
-    dir: &Path,
-    roots: BTreeSet<PathBuf>,
-    cancel: &AtomicBool,
-) -> Result<(), ServiceError> {
+fn apply_changes(dir: &Path, changes: Pending, cancel: &AtomicBool) -> Result<(), ServiceError> {
     let _lock = lock_writer(dir)?;
     let mut index = Index::open(&db_path(dir))?;
-    for root in roots {
-        index.refresh_root(&root, cancel)?;
+    index.exclude_directory(dir)?;
+    let paths: Vec<_> = changes.paths.into_iter().collect();
+    if let FileChanges::RebuildRequired = index.apply_file_changes(&paths, cancel)? {
+        for root in changes.roots {
+            index.refresh_root(&root, cancel)?;
+        }
     }
     Ok(())
 }
@@ -359,8 +402,10 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
             && (now >= next_periodic || next_update.is_some_and(|update| now >= update))
         {
             next_update = None;
-            let changes = std::mem::take(&mut *pending.lock().unwrap_or_else(|error| error.into_inner()));
+            let changes =
+                std::mem::take(&mut *pending.lock().unwrap_or_else(|error| error.into_inner()));
             if settings.roots.is_empty() && !db_path(dir).exists() {
+                drop(watcher.take());
                 next_periodic = now + RECONCILE_INTERVAL;
             } else {
                 let periodic = now >= next_periodic;
@@ -370,13 +415,15 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
                     drop(watcher.take());
                     watcher = start_watcher(&settings.roots, dir, &pending, &sender);
                     refresh_once(dir, &settings.roots, cancel).map(|_| ())
-                } else if changes.roots.is_empty() {
+                } else if changes.paths.is_empty() {
                     Ok(())
                 } else {
-                    refresh_changed_roots(dir, changes.roots, cancel)
+                    apply_changes(dir, changes, cancel)
                 };
                 match result {
-                    Ok(()) if periodic || changes.all => next_periodic = Instant::now() + RECONCILE_INTERVAL,
+                    Ok(()) if periodic || changes.all => {
+                        next_periodic = Instant::now() + RECONCILE_INTERVAL
+                    }
                     Ok(()) => (),
                     Err(_) if cancel.load(Ordering::Relaxed) => break,
                     Err(error) => {
@@ -410,9 +457,13 @@ mod native_paths {
     enum Encoded {
         Text(String),
         #[cfg(unix)]
-        Unix { unix: Vec<u8> },
+        Unix {
+            unix: Vec<u8>,
+        },
         #[cfg(windows)]
-        Windows { windows: Vec<u16> },
+        Windows {
+            windows: Vec<u16>,
+        },
     }
 
     impl Encoded {
@@ -423,12 +474,16 @@ mod native_paths {
             #[cfg(unix)]
             {
                 use std::os::unix::ffi::OsStrExt;
-                Self::Unix { unix: path.as_os_str().as_bytes().to_vec() }
+                Self::Unix {
+                    unix: path.as_os_str().as_bytes().to_vec(),
+                }
             }
             #[cfg(windows)]
             {
                 use std::os::windows::ffi::OsStrExt;
-                Self::Windows { windows: path.as_os_str().encode_wide().collect() }
+                Self::Windows {
+                    windows: path.as_os_str().encode_wide().collect(),
+                }
             }
         }
 
@@ -450,11 +505,18 @@ mod native_paths {
     }
 
     pub fn serialize<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
-        paths.iter().map(|path| Encoded::from_path(path)).collect::<Vec<_>>().serialize(serializer)
+        paths
+            .iter()
+            .map(|path| Encoded::from_path(path))
+            .collect::<Vec<_>>()
+            .serialize(serializer)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<PathBuf>, D::Error> {
-        Vec::<Encoded>::deserialize(deserializer).map(|paths| paths.into_iter().map(Encoded::into_path).collect())
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<PathBuf>, D::Error> {
+        Vec::<Encoded>::deserialize(deserializer)
+            .map(|paths| paths.into_iter().map(Encoded::into_path).collect())
     }
 }
 
@@ -466,7 +528,9 @@ mod tests {
     fn settings_round_trip_and_replace() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load_settings(dir.path()).unwrap(), Settings::default());
-        let settings = Settings { roots: vec![dir.path().join("Work & photos")] };
+        let settings = Settings {
+            roots: vec![dir.path().join("Work & photos")],
+        };
         save_settings(dir.path(), &settings).unwrap();
         assert_eq!(load_settings(dir.path()).unwrap(), settings);
         save_settings(dir.path(), &Settings::default()).unwrap();
@@ -478,7 +542,9 @@ mod tests {
     fn settings_preserve_non_utf8_unix_paths() {
         use std::os::unix::ffi::OsStringExt;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
+        let path = dir
+            .path()
+            .join(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
         let settings = Settings { roots: vec![path] };
         save_settings(dir.path(), &settings).unwrap();
         assert_eq!(load_settings(dir.path()).unwrap(), settings);
@@ -500,8 +566,18 @@ mod tests {
         let event = |path| Ok(notify::Event::new(EventKind::Any).add_path(PathBuf::from(path)));
         let mut pending = Pending::default();
         let roots = [(PathBuf::from("files"), PathBuf::from("files"))];
-        assert!(!record_event(event("state/index.sqlite3"), std::slice::from_ref(&state), &roots, &mut pending));
-        assert!(record_event(event("files/new.txt"), &[state], &roots, &mut pending));
+        assert!(!record_event(
+            event("state/index.sqlite3"),
+            std::slice::from_ref(&state),
+            &roots,
+            &mut pending
+        ));
+        assert!(record_event(
+            event("files/new.txt"),
+            &[state],
+            &roots,
+            &mut pending
+        ));
         assert_eq!(pending.roots, BTreeSet::from([PathBuf::from("files")]));
         assert!(!pending.all);
     }

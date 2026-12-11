@@ -38,13 +38,13 @@ install -m 644 "$portable/THIRD-PARTY-NOTICES.txt" "$portable/COPYRIGHT-library.
 
 cat > "$stage/debian/control" <<'CONTROL'
 Source: findwiz
-Maintainer: FindWiz contributors <https://github.com/Linkek/FindWiz>
+Maintainer: FindWiz contributors <Linkek@users.noreply.github.com>
 
 Package: findwiz
 Architecture: amd64
 Description: Fast local search for files and folders by name
 CONTROL
-dependencies=$(cd -- "$stage" && dpkg-shlibdeps -O -e"$deb/usr/bin/findwiz" -e"$deb/usr/bin/findwiz-cli")
+dependencies=$(cd -- "$stage" && dpkg-shlibdeps -O "$deb"/usr/bin/findwiz*)
 dependencies=${dependencies#shlibs:Depends=}
 
 cat > "$deb/DEBIAN/control" <<CONTROL
@@ -53,7 +53,7 @@ Version: $version
 Architecture: amd64
 Section: utils
 Priority: optional
-Maintainer: FindWiz contributors <https://github.com/Linkek/FindWiz>
+Maintainer: FindWiz contributors <Linkek@users.noreply.github.com>
 Homepage: https://linkek.github.io/FindWiz/
 Depends: $dependencies, libegl1, libgl1, libwayland-client0, libwayland-cursor0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2, xdg-utils
 Recommends: libgl1-mesa-dri

@@ -15,8 +15,8 @@ Every desktop download includes the command-line tool. Find the [release notes](
 | System | Download | Setup |
 | --- | --- | --- |
 | Windows x64 | [Installer](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-windows-x64-setup.exe) or [portable ZIP](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-windows-x64-portable.zip) | Run the installer or extract the ZIP and open `findwiz.exe`. |
-| macOS with Apple Silicon | [DMG](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-apple-silicon.dmg) | Open the image and copy FindWiz into Applications. |
-| macOS with Intel | [DMG](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-intel.dmg) | Open the image and copy FindWiz into Applications. |
+| macOS with Apple Silicon | [DMG](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-apple-silicon.dmg) | On macOS 12 or later, open the image and copy FindWiz into Applications. |
+| macOS with Intel | [DMG](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-macos-intel.dmg) | On macOS 12 or later, open the image and copy FindWiz into Applications. |
 | Linux x64 | [Debian package](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-linux-x64.deb) or [tar archive](https://github.com/Linkek/FindWiz/releases/latest/download/findwiz-linux-x64.tar.gz) | Install the downloaded package with `sudo apt install ./findwiz-linux-x64.deb`, or extract the archive and run `./findwiz`. |
 
 For scripted installation, download [install.ps1](https://github.com/Linkek/FindWiz/releases/latest/download/install.ps1) on Windows or [install.sh](https://github.com/Linkek/FindWiz/releases/latest/download/install.sh) on macOS and Linux. Run the downloaded script with PowerShell or `sh`. The current release is the default. To pin a release, pass `-Version v0.1.0` to the PowerShell script or `--version v0.1.0` to the shell script.
@@ -31,11 +31,13 @@ The desktop app and CLI share a local index for your account. FindWiz indexes na
 
 ### Search from your desktop launcher
 
-On Windows, the installer registers a Start menu shortcut you can find with **Win+S**. To make an existing local folder eligible for taskbar file results, explicitly include it in Windows Search. Windows maintains that index and controls when those results appear. [Windows Search setup and permissions](docs/windows-search.md)
+**Windows.** The installer registers a Start menu shortcut you can find with **Win+S**. To make an existing local folder eligible for taskbar file results, explicitly include it in Windows Search. Windows maintains that index and controls when those results appear. [Windows Search setup and permissions](docs/windows-search.md)
+
+**GNOME.** Install the Debian package and build your FindWiz index. Open Activities with the Super key and type a filename. If FindWiz doesn’t appear in results, check **Settings → Search** and enable FindWiz. Sign out and back in if GNOME needs to reload the provider. Activities searches the existing FindWiz index.
 
 ## Command line
 
-Use `findwiz-cli` from your terminal. If you have the portable download, run it from its extracted directory or add that directory to your `PATH`.
+Use `findwiz-cli` from your terminal. If you have a portable download, run it from the extracted directory or add that directory to your `PATH`. On macOS, the CLI is in `FindWiz.app/Contents/MacOS/`. The shell installer adds command links under `~/.local/bin`. On Windows, open a new terminal after installing to pick up the installer’s `PATH` change.
 
 ```sh
 findwiz-cli index "$HOME/Documents" "$HOME/Pictures"
@@ -47,8 +49,8 @@ findwiz-cli status
 | Command | Action |
 | --- | --- |
 | `index <folder> [more folders…]` | Save the folders to search and build the index. |
-| `search <query>` | Print matching paths. Put `--json` before `search` for structured output. |
-| `roots` | Show the current folders. |
+| `search <query> [--limit N]` | Print up to 100 matching paths by default. Put `--json` before `search` for structured output. |
+| `roots` or `roots suggested` | Show the current folders or suggested folders. |
 | `status` | Report the current index state. |
 | `rebuild` | Refresh the index using saved folders. |
 | `background` | Watch folders and update the index in the current terminal. |

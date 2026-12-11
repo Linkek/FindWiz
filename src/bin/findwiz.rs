@@ -7,6 +7,7 @@ mod view;
 #[path = "findwiz/worker.rs"]
 mod worker;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,10 +18,44 @@ use findwiz::index::RebuildReport;
 use findwiz::service::{self, Settings};
 use worker::{Event, Overview, SearchResult, Workers};
 
+#[derive(Debug, Eq, PartialEq)]
+enum Launch {
+    Desktop(String),
+    Background,
+}
+
+fn launch_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Launch, &'static str> {
+    let mut args = arguments.into_iter();
+    let launch = match args.next() {
+        None => Launch::Desktop(String::new()),
+        Some(flag) if flag == "--background" => Launch::Background,
+        Some(flag) if flag == "--search" => {
+            let query = args.next().ok_or("--search requires one query argument.")?;
+            Launch::Desktop(
+                query
+                    .into_string()
+                    .map_err(|_| "The query must be valid Unicode.")?,
+            )
+        }
+        Some(_) => return Err("Usage: findwiz [--search QUERY | --background]"),
+    };
+    if args.next().is_some() {
+        return Err("Usage: findwiz [--search QUERY | --background]");
+    }
+    Ok(launch)
+}
+
 fn main() -> std::process::ExitCode {
-    if std::env::args_os().nth(1).is_some_and(|argument| argument == "--background") {
+    let launch = match launch_arguments(std::env::args_os().skip(1)) {
+        Ok(launch) => launch,
+        Err(error) => {
+            eprintln!("{error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let Launch::Desktop(initial_query) = launch else {
         let run = || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            service::run_background(&service::state_dir()?, &AtomicBool::new(false))?;
+            service::run_login_background(&service::state_dir()?, &AtomicBool::new(false))?;
             Ok(())
         };
         return match run() {
@@ -30,7 +65,7 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         };
-    }
+    };
 
     shell::set_app_identity();
     let options = eframe::NativeOptions {
@@ -49,7 +84,7 @@ fn main() -> std::process::ExitCode {
     match eframe::run_native(
         "FindWiz",
         options,
-        Box::new(|creation| Ok(Box::new(FindWiz::new(&creation.egui_ctx)))),
+        Box::new(move |creation| Ok(Box::new(FindWiz::new(&creation.egui_ctx, initial_query)))),
     ) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -96,7 +131,7 @@ struct FindWiz {
 }
 
 impl FindWiz {
-    fn new(context: &egui::Context) -> Self {
+    fn new(context: &egui::Context, query: String) -> Self {
         view::configure(context);
         Self {
             workers: Workers::start(context),
@@ -106,7 +141,7 @@ impl FindWiz {
             overview: None,
             report: None,
             rebuild: None,
-            query: String::new(),
+            query,
             focus_query: true,
             generation: 0,
             due: None,
@@ -135,20 +170,29 @@ impl FindWiz {
                     self.suggested = suggested;
                     self.schedule_search(Duration::ZERO);
                 }
-                Event::Started(Err(error)) => self.error = Some(format!("Could not load settings. {error}")),
+                Event::Started(Err(error)) => {
+                    self.error = Some(format!("Could not load settings. {error}"))
+                }
                 Event::Overview(Ok(overview)) => self.overview = Some(overview),
-                Event::Overview(Err(error)) => self.error = Some(format!("Could not read the index. {error}")),
+                Event::Overview(Err(error)) => {
+                    self.error = Some(format!("Could not read the index. {error}"))
+                }
                 Event::Search(generation, result) if generation == self.generation => {
                     self.search = None;
                     match result {
                         Ok(found) => self.results = Some(found),
-                        Err(error) => self.error = Some(format!("Could not search the index. {error}")),
+                        Err(error) => {
+                            self.error = Some(format!("Could not search the index. {error}"))
+                        }
                     }
                 }
                 Event::Search(..) => {}
                 Event::SettingsSaved(settings) => self.settings = settings,
                 Event::Rebuilt(result) => {
-                    let cancelled = self.rebuild.take().is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    let cancelled = self
+                        .rebuild
+                        .take()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
                     match result {
                         Ok(report) => {
                             self.report = Some(report);
@@ -156,9 +200,13 @@ impl FindWiz {
                             self.schedule_search(Duration::ZERO);
                         }
                         Err(_) if cancelled => {
-                            self.notice = Some("Indexing stopped. The previous index is still available.".into());
+                            self.notice = Some(
+                                "Indexing stopped. The previous index is still available.".into(),
+                            );
                         }
-                        Err(error) => self.error = Some(format!("Could not update the index. {error}")),
+                        Err(error) => {
+                            self.error = Some(format!("Could not update the index. {error}"))
+                        }
                     }
                 }
                 Event::Login(result) => {
@@ -168,7 +216,10 @@ impl FindWiz {
                             self.login = Some(enabled);
                             self.login_error = None;
                         }
-                        Err(error) => self.login_error = Some(format!("Could not check or change login startup. {error}")),
+                        Err(error) => {
+                            self.login_error =
+                                Some(format!("Could not check or change login startup. {error}"))
+                        }
                     }
                 }
                 Event::Picked(picked) => {
@@ -279,7 +330,11 @@ impl FindWiz {
         if self.file_action_pending {
             return;
         }
-        if let Some(hit) = self.results.as_ref().and_then(|results| results.hits.get(index)) {
+        if let Some(hit) = self
+            .results
+            .as_ref()
+            .and_then(|results| results.hits.get(index))
+        {
             self.error = None;
             self.file_action_pending = true;
             self.workers.open_item(hit.path.clone(), reveal);
@@ -289,7 +344,11 @@ impl FindWiz {
     fn index_out_of_date(&self) -> bool {
         self.overview.as_ref().is_some_and(|overview| {
             overview.roots.len() != self.settings.roots.len()
-                || self.settings.roots.iter().any(|root| !overview.roots.contains(root))
+                || self
+                    .settings
+                    .roots
+                    .iter()
+                    .any(|root| !overview.roots.contains(root))
         })
     }
 }
@@ -307,5 +366,34 @@ impl eframe::App for FindWiz {
         let context = root_ui.ctx().clone();
         self.poll(&context);
         self.show(root_ui, &context);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arguments(values: &[&str]) -> Result<Launch, &'static str> {
+        launch_arguments(values.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn desktop_search_preserves_a_single_query_argument() {
+        for query in ["", "-folder", "--background", "two words", "café"] {
+            assert_eq!(
+                arguments(&["--search", query]),
+                Ok(Launch::Desktop(query.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn validates_launch_modes() {
+        assert_eq!(arguments(&[]), Ok(Launch::Desktop(String::new())));
+        assert_eq!(arguments(&["--background"]), Ok(Launch::Background));
+        assert!(arguments(&["--search"]).is_err());
+        assert!(arguments(&["--search", "one", "two"]).is_err());
+        assert!(arguments(&["--background", "extra"]).is_err());
+        assert!(arguments(&["unknown"]).is_err());
     }
 }

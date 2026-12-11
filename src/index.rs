@@ -14,7 +14,9 @@ use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, DirEntry, Metadata};
 use caseless::Caseless;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Statement, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, Statement, TransactionBehavior, params,
+};
 use unicode_normalization::UnicodeNormalization;
 
 const APPLICATION_ID: i32 = 0x4649_4e44;
@@ -58,8 +60,12 @@ impl fmt::Display for IndexError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Database(error) => write!(out, "Search database: {error}"),
-            Self::UnsupportedDatabase => write!(out, "This database is not a supported FindWiz index"),
-            Self::Root { path, source } => write!(out, "Unable to index {}: {source}", path.display()),
+            Self::UnsupportedDatabase => {
+                write!(out, "This database is not a supported FindWiz index")
+            }
+            Self::Root { path, source } => {
+                write!(out, "Unable to index {}: {source}", path.display())
+            }
             Self::UnknownRoot(path) => write!(out, "No indexed folder at {}", path.display()),
             Self::Cancelled => write!(out, "Cancelled"),
             Self::TimedOut => write!(out, "The search exceeded its time limit"),
@@ -114,6 +120,12 @@ pub struct RebuildReport {
     pub issues: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileChanges {
+    Applied { changed: u64 },
+    RebuildRequired,
+}
+
 impl RebuildReport {
     fn issue(&mut self, path: &Path, error: impl fmt::Display) {
         self.skipped += 1;
@@ -125,6 +137,7 @@ impl RebuildReport {
 
 pub struct Index {
     db: Connection,
+    excluded: Option<ExcludedDirectory>,
 }
 
 impl Index {
@@ -163,7 +176,7 @@ impl Index {
         if mode != "wal" && mode != "memory" {
             db.pragma_update(None, "journal_mode", "WAL")?;
         }
-        Ok(Self { db })
+        Ok(Self { db, excluded: None })
     }
 
     /// Open an existing index without initializing or writing its schema.
@@ -177,11 +190,21 @@ impl Index {
         if database_version(&db)? != (APPLICATION_ID, SCHEMA_VERSION) {
             return Err(IndexError::UnsupportedDatabase);
         }
-        Ok(Self { db })
+        Ok(Self { db, excluded: None })
+    }
+
+    /// Omit the service's own state directory from subsequent updates.
+    pub fn exclude_directory(&mut self, path: &Path) -> Result<(), IndexError> {
+        let path = normalize_root(path)?;
+        let id = root_id(&path)?;
+        self.excluded = Some(ExcludedDirectory { path, id });
+        Ok(())
     }
 
     pub fn roots(&self) -> Result<Vec<PathBuf>, IndexError> {
-        let mut statement = self.db.prepare_cached("SELECT path FROM roots ORDER BY id")?;
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT path FROM roots ORDER BY id")?;
         let paths = statement.query_map([], |row| read_path(row, 0))?;
         Ok(paths.collect::<rusqlite::Result<_>>()?)
     }
@@ -205,7 +228,9 @@ impl Index {
 
     /// Check exact membership of a stored native path in the current snapshot.
     pub fn contains_path(&self, path: &Path) -> Result<bool, IndexError> {
-        Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE path=?1)")?
+        Ok(self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE path=?1)")?
             .query_row([path_bytes(path)], |row| row.get(0))?)
     }
 
@@ -226,18 +251,37 @@ impl Index {
         mut progress: impl FnMut(u64),
     ) -> Result<RebuildReport, IndexError> {
         check_cancel(cancel)?;
-        let (roots, configured) = normalized_roots(roots, cancel)?;
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch("INSERT INTO name_search(name_search) VALUES('delete-all'); DELETE FROM roots;")?;
-        let mut report = RebuildReport { roots: roots.len(), ..Default::default() };
+        let (roots, mut configured) = normalized_roots(roots, cancel)?;
+        configured.ignore(self.excluded.as_ref());
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "INSERT INTO name_search(name_search) VALUES('delete-all'); DELETE FROM roots;",
+        )?;
+        let mut report = RebuildReport {
+            roots: roots.len(),
+            ..Default::default()
+        };
         for root in &roots {
             check_cancel(cancel)?;
             tx.execute("INSERT INTO roots(path) VALUES(?1)", [path_bytes(root)])?;
             let id = tx.last_insert_rowid();
             let before = report.entries;
-            scan_root(&tx, id, root, &configured, cancel, &mut report, &mut progress)?;
+            scan_root(
+                &tx,
+                id,
+                root,
+                &configured,
+                cancel,
+                &mut report,
+                &mut progress,
+            )?;
             let count = (report.entries - before) as i64;
-            tx.execute("UPDATE roots SET entry_count=?1 WHERE id=?2", params![count, id])?;
+            tx.execute(
+                "UPDATE roots SET entry_count=?1 WHERE id=?2",
+                params![count, id],
+            )?;
         }
         check_cancel(cancel)?;
         tx.commit()?;
@@ -246,15 +290,29 @@ impl Index {
     }
 
     /// Replace the entries from one configured root and keep all other roots.
-    pub fn refresh_root(&mut self, root: &Path, cancel: &AtomicBool) -> Result<RebuildReport, IndexError> {
+    pub fn refresh_root(
+        &mut self,
+        root: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<RebuildReport, IndexError> {
         check_cancel(cancel)?;
         let root = normalize_root(root)?;
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = tx.query_row("SELECT id FROM roots WHERE path=?1", [path_bytes(&root)], |row| row.get::<_, i64>(0))
-            .optional()?.ok_or_else(|| IndexError::UnknownRoot(root.clone()))?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = tx
+            .query_row(
+                "SELECT id FROM roots WHERE path=?1",
+                [path_bytes(&root)],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .ok_or_else(|| IndexError::UnknownRoot(root.clone()))?;
         let paths = {
             let mut statement = tx.prepare("SELECT path FROM roots")?;
-            statement.query_map([], |row| read_path(row, 0))?.collect::<rusqlite::Result<Vec<_>>>()?
+            statement
+                .query_map([], |row| read_path(row, 0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut configured = ConfiguredRoots::default();
         for path in paths {
@@ -263,18 +321,131 @@ impl Index {
             }
             configured.paths.insert(path);
         }
+        configured.ignore(self.excluded.as_ref());
         tx.execute(
             "INSERT INTO name_search(name_search, rowid, search_key)
              SELECT 'delete', id, search_key FROM entries WHERE root_id=?1",
             [id],
         )?;
         tx.execute("DELETE FROM entries WHERE root_id=?1", [id])?;
-        let mut report = RebuildReport { roots: 1, ..Default::default() };
-        scan_root(&tx, id, &root, &configured, cancel, &mut report, &mut |_| {})?;
-        tx.execute("UPDATE roots SET entry_count=?1 WHERE id=?2", params![report.entries as i64, id])?;
+        let mut report = RebuildReport {
+            roots: 1,
+            ..Default::default()
+        };
+        scan_root(
+            &tx,
+            id,
+            &root,
+            &configured,
+            cancel,
+            &mut report,
+            &mut |_| {},
+        )?;
+        tx.execute(
+            "UPDATE roots SET entry_count=?1 WHERE id=?2",
+            params![report.entries as i64, id],
+        )?;
         check_cancel(cancel)?;
         tx.commit()?;
         Ok(report)
+    }
+
+    /// Apply a batch of file notifications against the current filesystem state.
+    /// Include both endpoints of a rename. Directory events leave this transaction
+    /// untouched and should trigger reconciliation of the affected root.
+    pub fn apply_file_changes(
+        &mut self,
+        paths: &[PathBuf],
+        cancel: &AtomicBool,
+    ) -> Result<FileChanges, IndexError> {
+        check_cancel(cancel)?;
+        if paths.is_empty() {
+            return Ok(FileChanges::Applied { changed: 0 });
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut roots = stored_roots(&tx)?;
+        roots.sort_unstable_by_key(|(_, path)| std::cmp::Reverse(path.as_os_str().len()));
+        let mut seen = HashSet::new();
+        let mut changed = 0;
+        {
+            let mut writer = EntryWriter::new(&tx)?;
+            for path in paths {
+                check_cancel(cancel)?;
+                let path = normalize_root(path)?;
+                if self
+                    .excluded
+                    .as_ref()
+                    .is_some_and(|excluded| path.starts_with(&excluded.path))
+                    || !seen.insert(path.clone())
+                {
+                    continue;
+                }
+                let old = existing_entry(&tx, &path)?;
+                let Some((root_id, root)) = roots.iter().find(|(_, root)| path.starts_with(root))
+                else {
+                    if old.is_some() {
+                        return Ok(FileChanges::RebuildRequired);
+                    }
+                    continue;
+                };
+                if path == *root
+                    || old
+                        .as_ref()
+                        .is_some_and(|entry| entry.kind == EntryKind::Directory)
+                {
+                    return Ok(FileChanges::RebuildRequired);
+                }
+                let Some(name) = path.file_name() else {
+                    return Ok(FileChanges::RebuildRequired);
+                };
+                let parent = open_root(path.parent().unwrap());
+                let kind = match parent.and_then(|parent| parent.symlink_metadata(name)) {
+                    Ok(metadata) => Some(metadata_kind(&metadata)),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            && root_id_if_accessible(root) =>
+                    {
+                        None
+                    }
+                    Err(_) => return Ok(FileChanges::RebuildRequired),
+                };
+                if kind == Some(EntryKind::Directory) {
+                    return Ok(FileChanges::RebuildRequired);
+                }
+                if kind == old.as_ref().map(|entry| entry.kind) {
+                    continue;
+                }
+                let key = search_key(&name.to_string_lossy());
+                #[cfg(windows)]
+                if old.is_none() && kind.is_some() && has_case_alias(&tx, &path, &key)? {
+                    return Ok(FileChanges::RebuildRequired);
+                }
+                if let Some(old) = old {
+                    tx.execute(
+                        "INSERT INTO name_search(name_search, rowid, search_key) VALUES('delete', ?1, ?2)",
+                        params![old.id, old.key],
+                    )?;
+                    tx.execute("DELETE FROM entries WHERE id=?1", [old.id])?;
+                    tx.execute(
+                        "UPDATE roots SET entry_count=entry_count-1 WHERE id=?1",
+                        [old.root_id],
+                    )?;
+                }
+                if let Some(kind) = kind {
+                    writer.insert(*root_id, &path, &key, kind)?;
+                    tx.execute(
+                        "UPDATE roots SET entry_count=entry_count+1 WHERE id=?1",
+                        [root_id],
+                    )?;
+                }
+                changed += 1;
+            }
+        }
+        check_cancel(cancel)?;
+        tx.commit()?;
+        Ok(FileChanges::Applied { changed })
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, IndexError> {
@@ -292,7 +463,8 @@ impl Index {
         if Instant::now() >= deadline {
             return Err(IndexError::TimedOut);
         }
-        self.db.progress_handler(2000, Some(move || Instant::now() >= deadline))?;
+        self.db
+            .progress_handler(2000, Some(move || Instant::now() >= deadline))?;
         let result = self.search(query, limit);
         self.db.progress_handler(0, None::<fn() -> bool>)?;
         if Instant::now() >= deadline {
@@ -348,7 +520,8 @@ impl Index {
                     "SELECT e.path, e.kind FROM name_search AS f CROSS JOIN entries AS e ON e.id=f.rowid
                      WHERE f.search_key MATCH ?1 AND instr(e.search_key, ?2)>1 LIMIT ?3",
                 )?;
-                let mut rows = substring.query(params![literal, needle, db_limit(limit - hits.len())])?;
+                let mut rows =
+                    substring.query(params![literal, needle, db_limit(limit - hits.len())])?;
                 while let Some(row) = rows.next()? {
                     check_cancel(cancel)?;
                     hits.push(read_hit(row, 0)?);
@@ -383,7 +556,11 @@ fn search_short(
         while let Some(row) = rows.next()? {
             after = row.get::<_, i64>(0)?;
             let name = row.get_ref(3)?.as_str().map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(error))
+                rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
             })?;
             if name.find(needle).is_some_and(|offset| offset > 0) {
                 hits.push(read_hit(row, 1)?);
@@ -404,22 +581,75 @@ fn db_limit(limit: usize) -> i64 {
 }
 
 fn database_version(db: &Connection) -> rusqlite::Result<(i32, i32)> {
-    db.query_row("SELECT application_id, user_version FROM pragma_application_id(), pragma_user_version()", [], |row| {
-        Ok((row.get(0)?, row.get(1)?))
-    })
+    db.query_row(
+        "SELECT application_id, user_version FROM pragma_application_id(), pragma_user_version()",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
 }
 
 fn read_hit(row: &Row<'_>, column: usize) -> rusqlite::Result<SearchHit> {
     let path = read_path(row, column)?;
-    let raw = row.get::<_, i64>(column + 1)?;
-    let kind = match raw {
-        0 => EntryKind::File,
-        1 => EntryKind::Directory,
-        2 => EntryKind::Symlink,
-        3 => EntryKind::Other,
-        _ => return Err(rusqlite::Error::IntegralValueOutOfRange(column + 1, raw)),
-    };
+    let kind = read_kind(row, column + 1)?;
     Ok(SearchHit { path, kind })
+}
+
+fn read_kind(row: &Row<'_>, column: usize) -> rusqlite::Result<EntryKind> {
+    let raw = row.get::<_, i64>(column)?;
+    match raw {
+        0 => Ok(EntryKind::File),
+        1 => Ok(EntryKind::Directory),
+        2 => Ok(EntryKind::Symlink),
+        3 => Ok(EntryKind::Other),
+        _ => Err(rusqlite::Error::IntegralValueOutOfRange(column, raw)),
+    }
+}
+
+struct ExistingEntry {
+    id: i64,
+    root_id: i64,
+    key: String,
+    kind: EntryKind,
+}
+
+fn existing_entry(db: &Connection, path: &Path) -> rusqlite::Result<Option<ExistingEntry>> {
+    db.prepare_cached("SELECT id, root_id, search_key, kind FROM entries WHERE path=?1")?
+        .query_row([path_bytes(path)], |row| {
+            Ok(ExistingEntry {
+                id: row.get(0)?,
+                root_id: row.get(1)?,
+                key: row.get(2)?,
+                kind: read_kind(row, 3)?,
+            })
+        })
+        .optional()
+}
+
+fn stored_roots(db: &Connection) -> rusqlite::Result<Vec<(i64, PathBuf)>> {
+    db.prepare("SELECT id, path FROM roots")?
+        .query_map([], |row| Ok((row.get(0)?, read_path(row, 1)?)))?
+        .collect()
+}
+
+// By default Windows resolves a case-only rename's old spelling too. An
+// existing alias requires enumerating its root to determine the exact names,
+// including on directories where Windows enables case-sensitive lookup.
+#[cfg(windows)]
+fn has_case_alias(db: &Connection, path: &Path, key: &str) -> rusqlite::Result<bool> {
+    let folded = search_key(&path.to_string_lossy());
+    let mut statement = db.prepare_cached("SELECT path FROM entries WHERE search_key=?1")?;
+    let mut rows = statement.query([key])?;
+    while let Some(row) = rows.next()? {
+        let candidate = read_path(row, 0)?;
+        if search_key(&candidate.to_string_lossy()) == folded {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn root_id_if_accessible(root: &Path) -> bool {
+    open_root(root).is_ok()
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), IndexError> {
@@ -453,13 +683,25 @@ fn prefix_end(needle: &str) -> Option<String> {
 }
 
 fn normalize_root(path: &Path) -> Result<PathBuf, IndexError> {
-    let error = |source| IndexError::Root { path: path.to_path_buf(), source };
+    let error = |source| IndexError::Root {
+        path: path.to_path_buf(),
+        source,
+    };
     if path.as_os_str().is_empty() {
-        return Err(error(io::Error::new(io::ErrorKind::InvalidInput, "Folder path is empty")));
+        return Err(error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Folder path is empty",
+        )));
     }
     let path = std::path::absolute(path).map_err(error)?;
-    if path.components().any(|component| component == Component::ParentDir) {
-        return Err(error(io::Error::new(io::ErrorKind::InvalidInput, "Choose a folder path without parent components")));
+    if path
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose a folder path without parent components",
+        )));
     }
     Ok(path.components().collect())
 }
@@ -468,9 +710,30 @@ fn normalize_root(path: &Path) -> Result<PathBuf, IndexError> {
 struct ConfiguredRoots {
     paths: HashSet<PathBuf>,
     directories: HashSet<(u64, u64)>,
+    excluded: Option<ExcludedDirectory>,
 }
 
-fn normalized_roots(roots: &[PathBuf], cancel: &AtomicBool) -> Result<(Vec<PathBuf>, ConfiguredRoots), IndexError> {
+#[derive(Clone)]
+struct ExcludedDirectory {
+    path: PathBuf,
+    id: (u64, u64),
+}
+
+impl ConfiguredRoots {
+    fn ignore(&mut self, excluded: Option<&ExcludedDirectory>) {
+        if let Some(excluded) = excluded {
+            self.excluded = Some(excluded.clone());
+            if excluded.id.1 != 0 {
+                self.directories.insert(excluded.id);
+            }
+        }
+    }
+}
+
+fn normalized_roots(
+    roots: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Result<(Vec<PathBuf>, ConfiguredRoots), IndexError> {
     let mut configured = ConfiguredRoots::default();
     let mut normalized = Vec::new();
     for root in roots {
@@ -488,8 +751,12 @@ fn normalized_roots(roots: &[PathBuf], cancel: &AtomicBool) -> Result<(Vec<PathB
 
 fn root_id(path: &Path) -> Result<(u64, u64), IndexError> {
     let result = open_root(path).and_then(|dir| dir.dir_metadata());
-    result.map(|metadata| directory_id(&metadata))
-        .map_err(|source| IndexError::Root { path: path.to_path_buf(), source })
+    result
+        .map(|metadata| directory_id(&metadata))
+        .map_err(|source| IndexError::Root {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 fn open_root(path: &Path) -> io::Result<Dir> {
@@ -514,8 +781,37 @@ struct Scan<'a, 'db> {
     cancel: &'a AtomicBool,
     report: &'a mut RebuildReport,
     progress: &'a mut dyn FnMut(u64),
+    writer: EntryWriter<'db>,
+}
+
+struct EntryWriter<'db> {
     entries: Statement<'db>,
     postings: Statement<'db>,
+}
+
+impl<'db> EntryWriter<'db> {
+    fn new(db: &'db Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            entries: db.prepare(
+                "INSERT INTO entries(root_id, path, search_key, kind) VALUES(?1, ?2, ?3, ?4)",
+            )?,
+            postings: db.prepare("INSERT INTO name_search(rowid, search_key) VALUES(?1, ?2)")?,
+        })
+    }
+
+    fn insert(
+        &mut self,
+        root: i64,
+        path: &Path,
+        key: &str,
+        kind: EntryKind,
+    ) -> rusqlite::Result<()> {
+        let id = self
+            .entries
+            .insert(params![root, path_bytes(path), key, kind as i64])?;
+        self.postings.execute(params![id, key])?;
+        Ok(())
+    }
 }
 
 fn scan_root(
@@ -527,9 +823,18 @@ fn scan_root(
     report: &mut RebuildReport,
     progress: &mut dyn FnMut(u64),
 ) -> Result<(), IndexError> {
-    let error = |source| IndexError::Root { path: path.to_path_buf(), source };
+    let error = |source| IndexError::Root {
+        path: path.to_path_buf(),
+        source,
+    };
     let root = open_root(path).map_err(error)?;
     let metadata = root.dir_metadata().map_err(error)?;
+    let id = directory_id(&metadata);
+    if configured.excluded.as_ref().is_some_and(|excluded| {
+        path.starts_with(&excluded.path) || (id.1 != 0 && id == excluded.id)
+    }) {
+        return Ok(());
+    }
     let entries = root.entries().map_err(error)?;
     let mut scan = Scan {
         root_id,
@@ -537,10 +842,9 @@ fn scan_root(
         cancel,
         report,
         progress,
-        entries: db.prepare("INSERT INTO entries(root_id, path, search_key, kind) VALUES(?1, ?2, ?3, ?4) RETURNING id")?,
-        postings: db.prepare("INSERT INTO name_search(rowid, search_key) VALUES(?1, ?2)")?,
+        writer: EntryWriter::new(db)?,
     };
-    scan.walk(&root, entries, &mut path.to_path_buf(), &mut vec![directory_id(&metadata)])
+    scan.walk(&root, entries, &mut path.to_path_buf(), &mut vec![id])
 }
 
 impl Scan<'_, '_> {
@@ -577,6 +881,14 @@ impl Scan<'_, '_> {
         path: &mut PathBuf,
         ancestors: &mut Vec<(u64, u64)>,
     ) -> Result<(), IndexError> {
+        if self
+            .configured
+            .excluded
+            .as_ref()
+            .is_some_and(|excluded| *path == excluded.path)
+        {
+            return Ok(());
+        }
         let kind = match entry_kind(entry) {
             Ok(kind) => kind,
             Err(error) => {
@@ -585,8 +897,7 @@ impl Scan<'_, '_> {
             }
         };
         let key = search_key(&name.to_string_lossy());
-        let id = self.entries.query_row(params![self.root_id, path_bytes(path), key, kind as i64], |row| row.get::<_, i64>(0))?;
-        self.postings.execute(params![id, key])?;
+        self.writer.insert(self.root_id, path, &key, kind)?;
         self.report.entries += 1;
         if self.report.entries.is_multiple_of(1024) {
             (self.progress)(self.report.entries);
@@ -603,7 +914,9 @@ impl Scan<'_, '_> {
             let metadata = child.dir_metadata()?;
             let id = directory_id(&metadata);
             if is_reparse_point(&metadata) || (id.1 != 0 && ancestors.contains(&id)) {
-                return Err(io::Error::other("Directory is a reparse point or an ancestor alias"));
+                return Err(io::Error::other(
+                    "Directory is a reparse point or an ancestor alias",
+                ));
             }
             if id.1 != 0 && self.configured.directories.contains(&id) {
                 return Ok(None);
@@ -633,7 +946,11 @@ fn directory_id(metadata: &Metadata) -> (u64, u64) {
 
 fn entry_kind(entry: &DirEntry) -> io::Result<EntryKind> {
     let kind = entry.file_type()?;
-    if kind.is_symlink() || (kind.is_dir() && is_reparse_point(&entry.metadata()?)) {
+    #[cfg(windows)]
+    if kind.is_dir() && is_reparse_point(&entry.metadata()?) {
+        return Ok(EntryKind::Symlink);
+    }
+    if kind.is_symlink() {
         Ok(EntryKind::Symlink)
     } else if kind.is_dir() {
         Ok(EntryKind::Directory)
@@ -641,6 +958,18 @@ fn entry_kind(entry: &DirEntry) -> io::Result<EntryKind> {
         Ok(EntryKind::File)
     } else {
         Ok(EntryKind::Other)
+    }
+}
+
+fn metadata_kind(metadata: &Metadata) -> EntryKind {
+    if metadata.is_symlink() || is_reparse_point(metadata) {
+        EntryKind::Symlink
+    } else if metadata.is_dir() {
+        EntryKind::Directory
+    } else if metadata.is_file() {
+        EntryKind::File
+    } else {
+        EntryKind::Other
     }
 }
 
@@ -665,7 +994,10 @@ fn path_bytes(path: &Path) -> &[u8] {
 #[cfg(windows)]
 fn path_bytes(path: &Path) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().flat_map(u16::to_le_bytes).collect()
+    path.as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect()
 }
 
 #[cfg(unix)]
@@ -674,18 +1006,28 @@ fn read_path(row: &Row<'_>, column: usize) -> rusqlite::Result<PathBuf> {
     Ok(OsString::from_vec(row.get(column)?).into())
 }
 
+#[cfg(test)]
+mod tests;
+
 #[cfg(windows)]
 fn read_path(row: &Row<'_>, column: usize) -> rusqlite::Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let data = row.get_ref(column)?.as_blob().map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Blob, Box::new(error))
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Blob,
+            Box::new(error),
+        )
     })?;
     let (pairs, remainder) = data.as_chunks::<2>();
     if !remainder.is_empty() {
         return Err(rusqlite::Error::FromSqlConversionFailure(
             column,
             rusqlite::types::Type::Blob,
-            Box::new(io::Error::new(io::ErrorKind::InvalidData, "Invalid stored path")),
+            Box::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid stored path",
+            )),
         ));
     }
     let wide: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
