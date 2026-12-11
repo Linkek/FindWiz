@@ -1067,7 +1067,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "findwiz"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-io",
  "async-lock",
@@ -1078,6 +1078,7 @@ dependencies = [
  "eframe",
  "fs2",
  "futures-lite",
+ "libc",
  "notify",
  "rfd",
  "rusqlite",
@@ -1089,6 +1090,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winreg",
  "winresource",
+ "wiz-ui",
  "zbus",
 ]
 
@@ -3991,6 +3993,14 @@ checksum = "18e241e21bf0690cf99541caedf959c02c24f36f0bafec8f142ed4e6505ba774"
 dependencies = [
  "bitflags 2.13.2",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "wiz-ui"
+version = "0.1.0"
+source = "git+https://github.com/Linkek/SpaceWiz.git?rev=918ffb7f737a3e788b18ce93d40c816317c01794#918ffb7f737a3e788b18ce93d40c816317c01794"
+dependencies = [
+ "egui",
 ]
 
 [[package]]

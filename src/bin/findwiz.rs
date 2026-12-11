@@ -1,22 +1,34 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[path = "findwiz/drives.rs"]
+mod drives;
+#[cfg(windows)]
+#[path = "findwiz/quick_search.rs"]
+mod quick_search;
 #[path = "findwiz/shell.rs"]
 mod shell;
+#[cfg(windows)]
+#[path = "findwiz/tray.rs"]
+mod tray;
 #[path = "findwiz/view.rs"]
 mod view;
 #[path = "findwiz/worker.rs"]
 mod worker;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use drives::DriveRoot;
 use eframe::egui;
-use findwiz::index::RebuildReport;
-use findwiz::service::{self, Settings};
+use findwiz::index::{IndexProgress, RebuildReport};
+use findwiz::service::{self, BackgroundEvent, BackgroundStatus, Settings};
 use worker::{Event, Overview, SearchResult, Workers};
+
+const INDEX_POLL_INTERVAL: Duration = Duration::from_millis(750);
+const WATCHER_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Eq, PartialEq)]
 enum Launch {
@@ -53,7 +65,18 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let Launch::Desktop(initial_query) = launch else {
+    let background = matches!(launch, Launch::Background);
+    #[cfg(windows)]
+    let (tray, tray_error) = match tray::launch(&launch) {
+        Ok(Some(tray)) => (Some(tray), None),
+        Ok(None) => return std::process::ExitCode::SUCCESS,
+        Err(error) => (None, Some(error.to_string())),
+    };
+    #[cfg(windows)]
+    let resident = tray.is_some();
+    #[cfg(not(windows))]
+    let resident = false;
+    if background && !resident {
         let run = || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             service::run_login_background(&service::state_dir()?, &AtomicBool::new(false))?;
             Ok(())
@@ -65,6 +88,11 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         };
+    }
+
+    let initial_query = match launch {
+        Launch::Desktop(query) => query,
+        Launch::Background => String::new(),
     };
 
     shell::set_app_identity();
@@ -72,6 +100,7 @@ fn main() -> std::process::ExitCode {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("io.github.linkek.findwiz")
             .with_title("FindWiz")
+            .with_visible(!background)
             .with_inner_size([900.0, 620.0])
             .with_min_inner_size([480.0, 440.0])
             .with_icon(
@@ -84,7 +113,16 @@ fn main() -> std::process::ExitCode {
     match eframe::run_native(
         "FindWiz",
         options,
-        Box::new(move |creation| Ok(Box::new(FindWiz::new(&creation.egui_ctx, initial_query)))),
+        Box::new(move |creation| {
+            Ok(Box::new(FindWiz::new(
+                &creation.egui_ctx,
+                initial_query,
+                #[cfg(windows)]
+                tray,
+                #[cfg(windows)]
+                tray_error,
+            )))
+        }),
     ) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -94,10 +132,44 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-struct Preferences {
+#[derive(Default)]
+struct SourceSelection {
     roots: Vec<PathBuf>,
     new_path: String,
-    root_error: Option<&'static str>,
+    root_error: Option<String>,
+}
+
+impl SourceSelection {
+    fn add(&mut self, root: PathBuf, drives: &[DriveRoot]) {
+        if !self.roots.iter().any(|existing| {
+            drives::same_root(existing, &root)
+                || drives
+                    .iter()
+                    .any(|drive| matches_drive(existing, drive) && matches_drive(&root, drive))
+        }) {
+            self.roots.push(root);
+        }
+    }
+
+    fn toggle_drive(&mut self, drive: &DriveRoot) {
+        if self.roots.iter().any(|root| matches_drive(root, drive)) {
+            self.roots.retain(|root| !matches_drive(root, drive));
+        } else {
+            self.roots.push(drive.path.clone());
+        }
+    }
+}
+
+fn matches_drive(root: &Path, drive: &DriveRoot) -> bool {
+    drives::same_root(root, &drive.path)
+        || drive
+            .network_path
+            .as_ref()
+            .is_some_and(|alias| drives::same_root(root, alias))
+}
+
+struct Preferences {
+    sources: SourceSelection,
     #[cfg(windows)]
     windows_search: std::collections::HashMap<PathBuf, Result<bool, String>>,
     #[cfg(windows)]
@@ -109,104 +181,204 @@ struct FindWiz {
     directory: Option<PathBuf>,
     settings: Settings,
     suggested: Vec<PathBuf>,
+    drives: Option<Vec<DriveRoot>>,
     overview: Option<Overview>,
+    overview_due: Instant,
+    overview_pending: bool,
     report: Option<RebuildReport>,
-    rebuild: Option<Arc<AtomicBool>>,
+    progress: Option<IndexProgress>,
+    checking: Option<PathBuf>,
+    unavailable_sources: Vec<(PathBuf, String)>,
+    watcher: Option<Arc<AtomicBool>>,
+    watch_due: Option<Instant>,
+    watch_error: Option<String>,
+    external_watcher: bool,
+    awaiting_update: Option<SystemTime>,
+    sources_pending: bool,
+    refresh_pending: bool,
     query: String,
     focus_query: bool,
     generation: u64,
     due: Option<Instant>,
     search: Option<Arc<AtomicBool>>,
-    results: Option<SearchResult>,
+    refresh_search_pending: bool,
+    results: Option<Arc<SearchResult>>,
     selected: usize,
     scroll_to_selected: bool,
     preferences: Option<Preferences>,
+    onboarding: SourceSelection,
     picker_open: bool,
     file_action_pending: bool,
     login: Option<bool>,
     login_pending: bool,
     login_error: Option<String>,
-    notice: Option<String>,
+    index_error: Option<String>,
+    search_error: Option<String>,
     error: Option<String>,
+    #[cfg(windows)]
+    tray: Option<tray::Resident>,
+    #[cfg(windows)]
+    tray_error: Option<String>,
+    #[cfg(windows)]
+    quick_search: quick_search::QuickSearch,
 }
 
 impl FindWiz {
-    fn new(context: &egui::Context, query: String) -> Self {
+    fn new(
+        context: &egui::Context,
+        query: String,
+        #[cfg(windows)] tray: Option<tray::Resident>,
+        #[cfg(windows)] tray_error: Option<String>,
+    ) -> Self {
         view::configure(context);
+        #[cfg(windows)]
+        if let Some(tray) = &tray {
+            tray.attach(context);
+        }
         Self {
             workers: Workers::start(context),
             directory: None,
-            settings: Settings { roots: Vec::new() },
+            settings: Settings::default(),
             suggested: Vec::new(),
+            drives: None,
             overview: None,
+            overview_due: Instant::now(),
+            overview_pending: false,
             report: None,
-            rebuild: None,
+            progress: None,
+            checking: None,
+            unavailable_sources: Vec::new(),
+            watcher: None,
+            watch_due: None,
+            watch_error: None,
+            external_watcher: false,
+            awaiting_update: None,
+            sources_pending: false,
+            refresh_pending: false,
             query,
             focus_query: true,
             generation: 0,
             due: None,
             search: None,
+            refresh_search_pending: false,
             results: None,
             selected: 0,
             scroll_to_selected: false,
             preferences: None,
+            onboarding: SourceSelection::default(),
             picker_open: false,
             file_action_pending: false,
             login: None,
             login_pending: true,
             login_error: None,
-            notice: None,
+            index_error: None,
+            search_error: None,
             error: None,
+            #[cfg(windows)]
+            tray,
+            #[cfg(windows)]
+            tray_error,
+            #[cfg(windows)]
+            quick_search: quick_search::QuickSearch::default(),
         }
     }
 
     fn poll(&mut self, context: &egui::Context) {
         while let Ok(event) = self.workers.events.try_recv() {
             match event {
-                Event::Started(Ok((directory, settings, suggested))) => {
+                Event::Started(Ok((directory, settings))) => {
                     self.workers.open_index(&directory);
                     self.directory = Some(directory);
                     self.settings = settings;
-                    self.suggested = suggested;
+                    if !self.settings.roots.is_empty() {
+                        self.watch_due = Some(Instant::now());
+                    }
                     self.schedule_search(Duration::ZERO);
                 }
                 Event::Started(Err(error)) => {
                     self.error = Some(format!("Could not load settings. {error}"))
                 }
-                Event::Overview(Ok(overview)) => self.overview = Some(overview),
-                Event::Overview(Err(error)) => {
-                    self.error = Some(format!("Could not read the index. {error}"))
+                Event::SuggestedFolders(suggested) => self.suggested = suggested,
+                Event::Drives(drives) => self.drives = Some(drives),
+                Event::Overview(result) => {
+                    self.overview_pending = false;
+                    match result {
+                        Ok(overview) => self.update_overview(overview),
+                        Err(error) => {
+                            self.index_error = Some(format!("Could not read the index. {error}"))
+                        }
+                    }
                 }
                 Event::Search(generation, result) if generation == self.generation => {
                     self.search = None;
                     match result {
-                        Ok(found) => self.results = Some(found),
+                        Ok(found) => {
+                            self.search_error = None;
+                            replace_results(&mut self.results, &mut self.selected, found);
+                        }
                         Err(error) => {
-                            self.error = Some(format!("Could not search the index. {error}"))
+                            self.search_error = Some(format!("Could not search the index. {error}"))
                         }
                     }
                 }
                 Event::Search(..) => {}
-                Event::SettingsSaved(settings) => self.settings = settings,
-                Event::Rebuilt(result) => {
-                    let cancelled = self
-                        .rebuild
-                        .take()
-                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                Event::SettingsSaved(requested_at, result) => {
+                    self.sources_pending = false;
                     match result {
-                        Ok(report) => {
-                            self.report = Some(report);
-                            self.workers.overview();
+                        Ok(settings) => {
+                            self.settings = settings;
+                            self.report = None;
+                            self.progress = None;
+                            self.checking = None;
+                            self.unavailable_sources.clear();
+                            self.awaiting_update = Some(requested_at);
+                            self.onboarding = SourceSelection::default();
+                            if let Some(watcher) = &self.watcher {
+                                watcher.store(true, Ordering::Relaxed);
+                            }
+                            self.watch_due = Some(Instant::now());
+                            self.close_preferences();
                             self.schedule_search(Duration::ZERO);
                         }
-                        Err(_) if cancelled => {
-                            self.notice = Some(
-                                "Indexing stopped. The previous index is still available.".into(),
-                            );
-                        }
                         Err(error) => {
-                            self.error = Some(format!("Could not update the index. {error}"))
+                            self.error = Some(format!("Could not save your sources. {error}"))
                         }
+                    }
+                }
+                Event::RefreshRequested(result) => {
+                    self.refresh_pending = false;
+                    if let Err(error) = result {
+                        self.awaiting_update = None;
+                        self.error = Some(format!("Could not request an index update. {error}"));
+                    }
+                }
+                Event::IndexActivity(event)
+                    if self
+                        .watcher
+                        .as_ref()
+                        .is_some_and(|watcher| !watcher.load(Ordering::Relaxed)) =>
+                {
+                    self.external_watcher = false;
+                    self.handle_index_activity(event);
+                }
+                Event::IndexActivity(_) => {}
+                Event::WatcherStopped(result) => {
+                    let stopped = self
+                        .watcher
+                        .take()
+                        .is_some_and(|watcher| watcher.load(Ordering::Relaxed));
+                    if !stopped {
+                        self.external_watcher = result.is_ok();
+                        self.overview_due = Instant::now();
+                    }
+                    if let Err(error) = result {
+                        self.watch_error =
+                            Some(format!("Could not update the index. {error}. Retrying…"));
+                    }
+                    if self.watch_due.is_none()
+                        && (!self.settings.roots.is_empty() || self.awaiting_update.is_some())
+                    {
+                        self.watch_due = Some(Instant::now() + WATCHER_RETRY);
                     }
                 }
                 Event::Login(result) => {
@@ -225,7 +397,11 @@ impl FindWiz {
                 Event::Picked(picked) => {
                     self.picker_open = false;
                     if let Some(path) = picked {
-                        self.add_root(path);
+                        let sources = self
+                            .preferences
+                            .as_mut()
+                            .map_or(&mut self.onboarding, |preferences| &mut preferences.sources);
+                        sources.add(path, self.drives.as_deref().unwrap_or_default());
                     }
                 }
                 Event::Opened(result) => {
@@ -243,8 +419,25 @@ impl FindWiz {
                 }
             }
         }
+
+        let now = Instant::now();
+        if self.watcher.is_none()
+            && let Some(due) = self.watch_due
+        {
+            if due <= now {
+                self.start_watcher();
+            } else {
+                context.request_repaint_after(due - now);
+            }
+        }
+        if self.refresh_search_pending && self.search.is_none() && self.due.is_none() {
+            self.refresh_search_pending = false;
+            if !self.query.trim().is_empty() {
+                self.due = Some(now);
+            }
+        }
         if let Some(due) = self.due {
-            let wait = due.saturating_duration_since(Instant::now());
+            let wait = due.saturating_duration_since(now);
             if wait.is_zero() {
                 self.due = None;
                 let cancelled = Arc::new(AtomicBool::new(false));
@@ -259,6 +452,114 @@ impl FindWiz {
                 context.request_repaint_after(wait);
             }
         }
+        if self.directory.is_some()
+            && !self.overview_pending
+            && (self.overview.is_none()
+                || self.watch_due.is_some()
+                || self.watcher.is_some()
+                || self.awaiting_update.is_some()
+                || !self.settings.roots.is_empty())
+        {
+            if self.overview_due <= now {
+                self.overview_pending = self.workers.overview(self.external_watcher);
+                self.overview_due = now + INDEX_POLL_INTERVAL;
+            } else {
+                context.request_repaint_after(self.overview_due - now);
+            }
+        }
+    }
+
+    fn update_overview(&mut self, mut overview: Overview) {
+        self.index_error = None;
+        let has_background_status = overview.background.is_some();
+        if self.external_watcher
+            && let Some(status) = overview.background.take()
+        {
+            self.apply_background_status(status);
+        } else if self.external_watcher {
+            self.progress = None;
+            self.checking = None;
+        }
+        let revision_changed = self
+            .overview
+            .as_ref()
+            .is_none_or(|previous| previous.revision != overview.revision);
+        if revision_changed {
+            self.refresh_search_pending = true;
+        }
+        let nothing_to_clear = self.settings.roots.is_empty() && overview.revision.is_none();
+        let unreported_update = self.external_watcher
+            && !has_background_status
+            && self.awaiting_update.is_some_and(|request| {
+                revision_changed || request.elapsed().is_ok_and(|wait| wait >= WATCHER_RETRY)
+            });
+        if nothing_to_clear || unreported_update {
+            self.awaiting_update = None;
+        }
+        self.overview = Some(overview);
+    }
+
+    fn apply_background_status(&mut self, status: BackgroundStatus) {
+        // A newly requested refresh should stay pending while we still see an older report.
+        if self
+            .awaiting_update
+            .is_some_and(|request| status.updated_at.is_none_or(|updated| updated < request))
+        {
+            return;
+        }
+        self.progress = status.progress;
+        self.checking = status.checking;
+        self.unavailable_sources = status.unavailable;
+        if self.awaiting_update.is_none_or(|request| {
+            status
+                .report_updated_at
+                .is_some_and(|updated| updated >= request)
+        }) && let Some(report) = status.report
+        {
+            self.awaiting_update = None;
+            self.report = Some(report);
+        }
+        self.watch_error = status.failure.map(|error| {
+            self.awaiting_update = None;
+            format!("Could not update the index. {error}. Retrying…")
+        });
+    }
+
+    fn handle_index_activity(&mut self, event: BackgroundEvent) {
+        match event {
+            BackgroundEvent::Checking(path) => self.checking = path,
+            BackgroundEvent::Progress(progress) => {
+                self.watch_error = None;
+                self.checking = None;
+                if progress.visible
+                    && progress.entries > 0
+                    && self
+                        .overview
+                        .as_ref()
+                        .is_none_or(|overview| overview.stats.entries == 0)
+                {
+                    self.overview_due = Instant::now();
+                }
+                self.progress = Some(progress);
+            }
+            BackgroundEvent::Updated(report) => {
+                self.watch_error = None;
+                if let Some(report) = report {
+                    self.checking = None;
+                    self.progress = None;
+                    self.awaiting_update = None;
+                    self.report = Some(report);
+                }
+                self.overview_due = Instant::now();
+            }
+            BackgroundEvent::Unavailable(sources) => self.unavailable_sources = sources,
+            BackgroundEvent::Failed(error) => {
+                self.checking = None;
+                self.progress = None;
+                self.awaiting_update = None;
+                self.watch_error = Some(format!("Could not update the index. {error}. Retrying…"));
+            }
+        }
     }
 
     fn schedule_search(&mut self, delay: Duration) {
@@ -269,16 +570,19 @@ impl FindWiz {
         self.selected = 0;
         self.scroll_to_selected = true;
         self.results = None;
+        self.search_error = None;
+        self.refresh_search_pending = false;
         self.due = (self.directory.is_some() && !self.query.trim().is_empty())
             .then(|| Instant::now() + delay);
     }
 
     fn open_preferences(&mut self) {
-        if self.preferences.is_none() {
+        if self.preferences.is_none() && !self.picker_open {
             self.preferences = Some(Preferences {
-                roots: self.settings.roots.clone(),
-                new_path: String::new(),
-                root_error: None,
+                sources: SourceSelection {
+                    roots: self.settings.roots.clone(),
+                    ..Default::default()
+                },
                 #[cfg(windows)]
                 windows_search: std::collections::HashMap::new(),
                 #[cfg(windows)]
@@ -292,79 +596,91 @@ impl FindWiz {
         self.focus_query = true;
     }
 
-    fn add_root(&mut self, path: PathBuf) {
-        if let Some(preferences) = &mut self.preferences
-            && !preferences.roots.contains(&path)
-        {
-            preferences.roots.push(path);
-        }
-    }
-
     fn pick_folder(&mut self) {
         if !self.picker_open {
-            self.open_preferences();
             self.picker_open = true;
             self.workers.pick_folder();
         }
     }
 
-    fn start_rebuild(&mut self, updated: Option<Vec<PathBuf>>) {
-        if self.rebuild.is_some() {
-            return;
+    fn start_watcher(&mut self) {
+        if let Some(directory) = self.directory.clone() {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            self.workers.watch(directory, Arc::clone(&cancelled));
+            self.watcher = Some(cancelled);
+            self.watch_due = None;
         }
-        let Some(directory) = self.directory.clone() else {
-            return;
-        };
-        self.error = None;
-        self.notice = None;
-        self.report = None;
-        let save = updated.is_some();
-        let roots = updated.unwrap_or_else(|| self.settings.roots.clone());
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.workers
-            .rebuild(directory, Settings { roots }, save, Arc::clone(&cancelled));
-        self.rebuild = Some(cancelled);
+    }
+
+    fn save_sources(&mut self, roots: Vec<PathBuf>) {
+        if let Some(directory) = self.directory.clone() {
+            self.error = None;
+            self.sources_pending = true;
+            self.workers.save_sources(directory, Settings { roots });
+        }
+    }
+
+    fn request_rebuild(&mut self) {
+        if let Some(directory) = self.directory.clone() {
+            self.error = None;
+            self.watch_error = None;
+            self.awaiting_update = Some(SystemTime::now());
+            self.refresh_pending = true;
+            self.workers.request_refresh(directory);
+        }
     }
 
     fn open_item(&mut self, index: usize, reveal: bool) {
-        if self.file_action_pending {
-            return;
-        }
         if let Some(hit) = self
             .results
             .as_ref()
             .and_then(|results| results.hits.get(index))
         {
-            self.error = None;
-            self.file_action_pending = true;
-            self.workers.open_item(hit.path.clone(), reveal);
+            self.open_path(hit.path.clone(), reveal);
         }
     }
 
-    fn index_out_of_date(&self) -> bool {
-        self.overview.as_ref().is_some_and(|overview| {
-            overview.roots.len() != self.settings.roots.len()
-                || self
-                    .settings
-                    .roots
-                    .iter()
-                    .any(|root| !overview.roots.contains(root))
-        })
+    fn open_path(&mut self, path: PathBuf, reveal: bool) {
+        if !self.file_action_pending {
+            self.error = None;
+            self.file_action_pending = true;
+            self.workers.open_item(path, reveal);
+        }
     }
+}
+
+fn replace_results(
+    results: &mut Option<Arc<SearchResult>>,
+    selected: &mut usize,
+    next: SearchResult,
+) {
+    let selected_path = results
+        .as_ref()
+        .and_then(|current| current.hits.get(*selected))
+        .map(|hit| &hit.path);
+    *selected = selected_path
+        .and_then(|path| next.hits.iter().position(|hit| &hit.path == path))
+        .unwrap_or_else(|| (*selected).min(next.hits.len().saturating_sub(1)));
+    *results = Some(Arc::new(next));
 }
 
 impl Drop for FindWiz {
     fn drop(&mut self) {
-        for flag in [&self.rebuild, &self.search].into_iter().flatten() {
+        for flag in [&self.watcher, &self.search].into_iter().flatten() {
             flag.store(true, Ordering::Relaxed);
         }
     }
 }
 
 impl eframe::App for FindWiz {
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(context);
+        #[cfg(windows)]
+        self.resident_logic(context);
+    }
+
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let context = root_ui.ctx().clone();
-        self.poll(&context);
         self.show(root_ui, &context);
     }
 }
@@ -395,5 +711,66 @@ mod tests {
         assert!(arguments(&["--search", "one", "two"]).is_err());
         assert!(arguments(&["--background", "extra"]).is_err());
         assert!(arguments(&["unknown"]).is_err());
+    }
+
+    #[test]
+    fn source_cards_toggle_independently_and_match_known_network_aliases() {
+        let fixture = tempfile::tempdir().unwrap();
+        let local = DriveRoot {
+            path: fixture.path().join("local"),
+            label: "Local".into(),
+            kind: drives::DriveKind::Local,
+            network_path: None,
+        };
+        let server_path = fixture.path().join("server").join("share");
+        let mapped = DriveRoot {
+            path: fixture.path().join("mapped"),
+            label: "Mapped".into(),
+            kind: drives::DriveKind::Network,
+            network_path: Some(server_path.clone()),
+        };
+        let drives = [local, mapped];
+        let mut sources = SourceSelection::default();
+        sources.toggle_drive(&drives[0]);
+        sources.toggle_drive(&drives[1]);
+        sources.add(server_path.clone(), &drives);
+        assert_eq!(
+            sources.roots,
+            [drives[0].path.clone(), drives[1].path.clone()]
+        );
+        sources.toggle_drive(&drives[1]);
+        sources.add(server_path.clone(), &drives);
+        assert_eq!(sources.roots, [drives[0].path.clone(), server_path]);
+        sources.toggle_drive(&drives[1]);
+        assert_eq!(sources.roots, [drives[0].path.clone()]);
+    }
+
+    #[test]
+    fn visible_index_updates_preserve_the_selected_result_by_path() {
+        use findwiz::index::{EntryKind, SearchHit};
+
+        fn result(names: &[&str]) -> SearchResult {
+            SearchResult {
+                hits: names
+                    .iter()
+                    .map(|name| SearchHit {
+                        path: PathBuf::from(name),
+                        kind: EntryKind::File,
+                    })
+                    .collect(),
+                limited: false,
+            }
+        }
+
+        let mut results = Some(Arc::new(result(&["beta", "gamma", "delta"])));
+        let mut selected = 1;
+        replace_results(
+            &mut results,
+            &mut selected,
+            result(&["alpha", "beta", "gamma", "delta"]),
+        );
+        assert_eq!(selected, 2);
+        replace_results(&mut results, &mut selected, result(&["alpha"]));
+        assert_eq!(selected, 0);
     }
 }

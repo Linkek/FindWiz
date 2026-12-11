@@ -1,6 +1,7 @@
 //! Per-user settings, coordinated index writers and background refresh.
 
 mod startup;
+mod status;
 
 use std::collections::BTreeSet;
 use std::env;
@@ -8,28 +9,44 @@ use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use fs2::FileExt;
 use notify::event::ModifyKind;
 use notify::{Config, EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
-use crate::index::{FileChanges, Index, RebuildReport, normalize_root};
+use crate::index::boundary::Mounts;
+use crate::index::{
+    FileChanges, Index, IndexError, IndexProgress, RebuildReport, normalize_root, readable_root,
+};
+use crate::native_paths;
 
 pub use startup::{login_state, set_login_startup};
+pub use status::{BackgroundStatus, background_status};
 
 pub type ServiceError = Box<dyn Error + Send + Sync>;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-const UNWATCHED_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const UNWATCHED_INTERVAL: Duration = Duration::from_secs(60);
 const WATCH_DELAY: Duration = Duration::from_millis(300);
 const SETTINGS_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
+const WRITER_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_PENDING_PATHS: usize = 4_096;
+const REFRESH_REQUEST: &str = "refresh.request";
+
+#[derive(Debug)]
+pub enum BackgroundEvent {
+    Checking(Option<PathBuf>),
+    Progress(IndexProgress),
+    Unavailable(Vec<(PathBuf, String)>),
+    Updated(Option<RebuildReport>),
+    Failed(String),
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -204,10 +221,32 @@ pub fn refresh_once(
     roots: &[PathBuf],
     cancel: &AtomicBool,
 ) -> Result<RebuildReport, ServiceError> {
+    refresh_once_with_progress(dir, roots, cancel, |_| {})
+}
+
+pub fn refresh_once_with_progress(
+    dir: &Path,
+    roots: &[PathBuf],
+    cancel: &AtomicBool,
+    progress: impl FnMut(IndexProgress),
+) -> Result<RebuildReport, ServiceError> {
     let _lock = lock_writer(dir)?;
     let mut index = Index::open(&db_path(dir))?;
     index.exclude_directory(dir)?;
-    Ok(index.rebuild(roots, cancel)?)
+    Ok(index.rebuild_live(roots, cancel, progress)?)
+}
+
+/// Nudge the current watcher, including one running in another process.
+pub fn request_refresh(dir: &Path) -> io::Result<()> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    prepare_state_dir(dir)?;
+    let request = format!(
+        "{:?}:{}:{}",
+        SystemTime::now(),
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed),
+    );
+    write_atomic(&dir.join(REFRESH_REQUEST), request.as_bytes())
 }
 
 fn lock_writer(dir: &Path) -> io::Result<File> {
@@ -274,22 +313,42 @@ fn record_event(
         // content of an existing entry does not change either.
         return false;
     }
+    // ReadDirectoryChangesW reports content and timestamp updates as this
+    // generic event. Windows reports name changes with separate event kinds.
+    #[cfg(windows)]
+    if matches!(event.kind, EventKind::Modify(ModifyKind::Any)) {
+        return false;
+    }
     let mut changed = false;
     for path in event.paths {
         let key = watch_key(&path);
         if states.iter().any(|state| key.starts_with(state)) {
             continue;
         }
-        changed = true;
-        let mut matched = false;
-        for (root, root_key) in roots {
-            if key.starts_with(root_key) || root_key.starts_with(&key) {
-                pending.roots.insert(root.clone());
-                matched = true;
-            }
+        if roots.iter().any(|(_, root_key)| {
+            &key == root_key
+                || (root_key.starts_with(&key)
+                    && matches!(
+                        event.kind,
+                        EventKind::Create(_)
+                            | EventKind::Remove(_)
+                            | EventKind::Modify(ModifyKind::Name(_))
+                    ))
+        }) {
+            pending.reconcile();
+            return true;
         }
+        let Some((root, _)) = roots
+            .iter()
+            .filter(|(_, root_key)| key.starts_with(root_key))
+            .max_by_key(|(_, root_key)| root_key.as_os_str().len())
+        else {
+            continue;
+        };
+        pending.roots.insert(root.clone());
+        changed = true;
         pending.paths.insert(path);
-        if !matched || pending.paths.len() > MAX_PENDING_PATHS {
+        if pending.paths.len() > MAX_PENDING_PATHS {
             pending.reconcile();
             break;
         }
@@ -317,6 +376,15 @@ fn start_watcher(
             (root.clone(), watch_key(&physical))
         })
         .collect();
+    let root_parents: BTreeSet<_> = roots
+        .iter()
+        .map(|root| normalize_root(root).unwrap_or_else(|_| root.clone()))
+        .filter_map(|root| root.parent().map(Path::to_owned))
+        .filter(|parent| {
+            let key = watch_key(parent);
+            watched.iter().all(|(_, root)| !key.starts_with(root))
+        })
+        .collect();
     let pending = Arc::clone(pending);
     let changed = changed.clone();
     let mut watcher = match notify::RecommendedWatcher::new(
@@ -335,14 +403,25 @@ fn start_watcher(
         }
     };
     let unwatched = watch_roots(&mut watcher, roots);
+    // Keep an eye on the selected folder name itself. Recursive watches can
+    // detach when a folder is moved or removed and cannot see its replacement.
+    for parent in root_parents {
+        let _ = watcher.watch(&parent, RecursiveMode::NonRecursive);
+    }
     (Some(watcher), unwatched)
 }
 
 fn watch_roots(watcher: &mut notify::RecommendedWatcher, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mounts = Mounts::read();
     roots
         .iter()
         .filter_map(|root| {
             let physical = normalize_root(root).unwrap_or_else(|_| root.clone());
+            // Recursive inotify registration traverses the subtree itself.
+            // Reconcile roots with nested mounts via the scoped index crawl.
+            if !mounts.supports_recursive_watch(&physical) {
+                return Some(root.clone());
+            }
             watcher
                 .watch(&physical, RecursiveMode::Recursive)
                 .err()
@@ -355,63 +434,144 @@ fn watch_roots(watcher: &mut notify::RecommendedWatcher, roots: &[PathBuf]) -> V
 }
 
 pub fn run_background(dir: &Path, cancel: &AtomicBool) -> Result<(), ServiceError> {
-    run_background_inner(dir, cancel, false)
+    run_background_with_events(dir, cancel, |_| {})
+}
+
+pub fn run_background_with_events(
+    dir: &Path,
+    cancel: &AtomicBool,
+    on_event: impl FnMut(BackgroundEvent),
+) -> Result<(), ServiceError> {
+    run_background_inner(dir, cancel, false, on_event)
 }
 
 pub fn run_login_background(dir: &Path, cancel: &AtomicBool) -> Result<(), ServiceError> {
-    run_background_inner(dir, cancel, true)
+    run_background_inner(dir, cancel, true, |_| {})
 }
 
-fn apply_changes(dir: &Path, changes: Pending, cancel: &AtomicBool) -> Result<(), ServiceError> {
+fn apply_changes(dir: &Path, changes: Pending, cancel: &AtomicBool) -> Result<bool, ServiceError> {
     let _lock = lock_writer(dir)?;
     let mut index = Index::open(&db_path(dir))?;
     index.exclude_directory(dir)?;
     let paths: Vec<_> = changes.paths.into_iter().collect();
-    if let FileChanges::RebuildRequired = index.apply_file_changes(&paths, cancel)? {
-        for root in changes.roots {
-            index.refresh_root(&root, cancel)?;
+    match index.apply_file_changes(&paths, cancel)? {
+        FileChanges::Applied { changed } => Ok(changed != 0),
+        FileChanges::RebuildRequired => {
+            for root in changes.roots {
+                index.refresh_root(&root, cancel)?;
+            }
+            Ok(true)
         }
     }
-    Ok(())
+}
+
+fn refresh_available(
+    dir: &Path,
+    roots: &[PathBuf],
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(BackgroundEvent),
+) -> Result<(RebuildReport, BTreeSet<PathBuf>), ServiceError> {
+    let _lock = lock_writer(dir)?;
+    let mut available = Vec::new();
+    let mut unavailable = Vec::new();
+    let mounts = Mounts::read();
+    for root in roots {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IndexError::Cancelled.into());
+        }
+        if mounts.is_network(root) {
+            on_event(BackgroundEvent::Checking(Some(root.clone())));
+        }
+        match readable_root(root) {
+            Ok(path) => available.push((root, path)),
+            Err(IndexError::Root { source, .. }) => {
+                unavailable.push((root.clone(), source.to_string()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut index = Index::open(&db_path(dir))?;
+    index.exclude_directory(dir)?;
+    let mut report = loop {
+        on_event(BackgroundEvent::Unavailable(unavailable.clone()));
+        let paths: Vec<_> = available.iter().map(|(_, path)| path.clone()).collect();
+        let result = index.rebuild_live(&paths, cancel, |progress| {
+            on_event(BackgroundEvent::Progress(progress));
+        });
+        match result {
+            Ok(report) => break report,
+            Err(IndexError::Root { path, source }) => {
+                let Some(position) = available.iter().position(|(_, root)| root == &path) else {
+                    return Err(IndexError::Root { path, source }.into());
+                };
+                let (root, _) = available.remove(position);
+                unavailable.push((root.clone(), source.to_string()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    for (root, error) in &unavailable {
+        report.issue(root, error);
+    }
+    Ok((
+        report,
+        unavailable.into_iter().map(|(root, _)| root).collect(),
+    ))
 }
 
 fn refresh_unwatched(
     dir: &Path,
-    roots: &[PathBuf],
+    roots: &BTreeSet<PathBuf>,
     cancel: &AtomicBool,
+    emit: &mut dyn FnMut(BackgroundEvent),
 ) -> Result<(), ServiceError> {
     let _lock = lock_writer(dir)?;
     let mut index = Index::open(&db_path(dir))?;
     index.exclude_directory(dir)?;
     for root in roots {
-        if let Err(error) = index.refresh_root(root, cancel) {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            eprintln!(
-                "Could not refresh unwatched root {}: {error}",
-                root.display()
-            );
-        }
+        emit(BackgroundEvent::Checking(Some(root.clone())));
+        index.refresh_root(root, cancel)?;
     }
     Ok(())
 }
 
-fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<(), ServiceError> {
+fn network_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mounts = Mounts::read();
+    roots
+        .iter()
+        .filter(|root| mounts.is_network(root))
+        .cloned()
+        .collect()
+}
+
+fn run_background_inner(
+    dir: &Path,
+    cancel: &AtomicBool,
+    login: bool,
+    mut on_event: impl FnMut(BackgroundEvent),
+) -> Result<(), ServiceError> {
     prepare_state_dir(dir)?;
     let Some(_instance) = lock(dir, "background.lock")? else {
         return Ok(());
+    };
+    let mut status = status::StatusSink::new(dir);
+    let mut emit = |event| {
+        status.record(&event);
+        on_event(event);
     };
     let (sender, events) = mpsc::sync_channel(1);
     let pending = Arc::new(Mutex::new(Pending::default()));
     let mut configured = None;
     let mut watcher = None;
     let mut unwatched = Vec::new();
+    let mut unavailable = BTreeSet::new();
+    let mut network = Vec::new();
     let mut next_read = Instant::now();
     let mut next_periodic = Instant::now();
     let mut next_unwatched = Instant::now() + UNWATCHED_INTERVAL;
     let mut next_update = None;
     let mut settings_error = None;
+    let mut refresh_request = None;
 
     while !cancel.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -423,9 +583,15 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
             }
             match load_settings(dir) {
                 Ok(settings) => {
-                    settings_error = None;
+                    if settings_error.take().is_some() {
+                        next_periodic = now;
+                    }
                     if configured.as_ref() != Some(&settings) {
                         roots_changed = true;
+                        network = network_roots(&settings.roots);
+                        if let Some(root) = network.first() {
+                            emit(BackgroundEvent::Checking(Some(root.clone())));
+                        }
                         drop(watcher.take());
                         (watcher, unwatched) =
                             start_watcher(&settings.roots, dir, &pending, &sender);
@@ -438,9 +604,15 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
                     let error = error.to_string();
                     if settings_error.as_ref() != Some(&error) {
                         eprintln!("Could not read FindWiz settings: {error}");
+                        emit(BackgroundEvent::Failed(error.clone()));
                         settings_error = Some(error);
                     }
                 }
+            }
+            let requested = fs::read(dir.join(REFRESH_REQUEST)).ok();
+            if requested != refresh_request {
+                next_periodic = now;
+                refresh_request = requested;
             }
         }
         if settings_error.is_none()
@@ -459,26 +631,56 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
                     // Retry roots that were unavailable or replaced before
                     // reconciling. Watches are active before the scan begins.
                     if !roots_changed {
+                        if let Some(root) = network.first() {
+                            emit(BackgroundEvent::Checking(Some(root.clone())));
+                        }
                         drop(watcher.take());
                         (watcher, unwatched) =
                             start_watcher(&settings.roots, dir, &pending, &sender);
                     }
-                    next_unwatched = now + UNWATCHED_INTERVAL;
-                    refresh_once(dir, &settings.roots, cancel).map(|_| ())
+                    refresh_available(dir, &settings.roots, cancel, &mut emit).map(Some)
                 } else if changes.paths.is_empty() {
-                    Ok(())
+                    Ok(None)
                 } else {
-                    apply_changes(dir, changes, cancel)
+                    apply_changes(dir, changes, cancel).map(|changed| {
+                        if changed {
+                            emit(BackgroundEvent::Updated(None));
+                        }
+                        None
+                    })
                 };
                 match result {
-                    Ok(()) if reconcile => next_periodic = Instant::now() + RECONCILE_INTERVAL,
-                    Ok(()) => (),
+                    Ok(Some((report, offline))) => {
+                        unavailable = offline;
+                        network = network_roots(&settings.roots);
+                        let finished = Instant::now();
+                        next_periodic = finished + RECONCILE_INTERVAL;
+                        next_unwatched = finished + UNWATCHED_INTERVAL;
+                        emit(BackgroundEvent::Updated(Some(report)));
+                    }
+                    Ok(None) => (),
                     Err(_) if cancel.load(Ordering::Relaxed) => break,
                     Err(error) => {
-                        eprintln!("FindWiz background refresh will retry: {error}");
-                        next_periodic = next_periodic.min(Instant::now() + RETRY_DELAY);
-                        if next_periodic <= now {
-                            next_periodic = Instant::now() + RETRY_DELAY;
+                        let writer_busy = error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock);
+                        let lost_root = !reconcile
+                            && error.downcast_ref::<IndexError>().is_some_and(|error| {
+                                matches!(
+                                    error,
+                                    IndexError::Root { .. } | IndexError::UnknownRoot(_)
+                                )
+                            });
+                        let retry = if writer_busy || lost_root {
+                            WRITER_RETRY_DELAY
+                        } else {
+                            eprintln!("FindWiz background refresh will retry: {error}");
+                            emit(BackgroundEvent::Failed(error.to_string()));
+                            RETRY_DELAY
+                        };
+                        let retry_at = Instant::now() + retry;
+                        if next_periodic <= now || retry_at < next_periodic {
+                            next_periodic = retry_at;
                         }
                     }
                 }
@@ -486,21 +688,47 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
         }
         if settings_error.is_none()
             && let Some(settings) = &configured
-            && !unwatched.is_empty()
+            && (!unwatched.is_empty() || !unavailable.is_empty() || !network.is_empty())
             && now >= next_unwatched
         {
+            let started = Instant::now();
             let previous = std::mem::take(&mut unwatched);
+            let mut probe = |root: &PathBuf| {
+                emit(BackgroundEvent::Checking(Some(root.clone())));
+                readable_root(root).is_ok()
+            };
+            let changed_availability = unavailable.iter().any(&mut probe)
+                || previous
+                    .iter()
+                    .chain(&network)
+                    .any(|root| !unavailable.contains(root) && !probe(root));
+            if changed_availability {
+                next_periodic = Instant::now();
+                continue;
+            }
             if let Some(watcher) = &mut watcher {
                 unwatched = watch_roots(watcher, &previous);
             } else {
                 (watcher, unwatched) = start_watcher(&settings.roots, dir, &pending, &sender);
             }
-            let result = refresh_unwatched(dir, &previous, cancel);
-            next_unwatched = Instant::now() + UNWATCHED_INTERVAL;
-            if let Err(error) = result {
-                eprintln!("FindWiz could not refresh unwatched roots: {error}");
-                next_periodic = next_periodic.min(Instant::now() + RETRY_DELAY);
+            let active: BTreeSet<_> = previous
+                .into_iter()
+                .chain(network.iter().cloned())
+                .filter(|root| !unavailable.contains(root))
+                .collect();
+            if !active.is_empty() {
+                match refresh_unwatched(dir, &active, cancel, &mut emit) {
+                    Ok(()) => emit(BackgroundEvent::Updated(None)),
+                    Err(_) if cancel.load(Ordering::Relaxed) => break,
+                    Err(error) => {
+                        eprintln!("FindWiz will retry unwatched roots: {error}");
+                        next_periodic = next_periodic.min(Instant::now() + RETRY_DELAY);
+                    }
+                }
             }
+            emit(BackgroundEvent::Checking(None));
+            let finished = Instant::now();
+            next_unwatched = finished + unwatched_delay(finished.duration_since(started));
         }
         let timeout = Duration::from_millis(250);
         let timeout = if settings_error.is_none()
@@ -521,82 +749,14 @@ fn run_background_inner(dir: &Path, cancel: &AtomicBool, login: bool) -> Result<
     Ok(())
 }
 
-mod native_paths {
-    use std::path::PathBuf;
-
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    #[derive(Deserialize, Serialize)]
-    #[serde(untagged)]
-    enum Encoded {
-        Text(String),
-        #[cfg(unix)]
-        Unix {
-            unix: Vec<u8>,
-        },
-        #[cfg(windows)]
-        Windows {
-            windows: Vec<u16>,
-        },
-    }
-
-    impl Encoded {
-        fn from_path(path: &std::path::Path) -> Self {
-            if let Some(text) = path.to_str() {
-                return Self::Text(text.to_owned());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStrExt;
-                Self::Unix {
-                    unix: path.as_os_str().as_bytes().to_vec(),
-                }
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::ffi::OsStrExt;
-                Self::Windows {
-                    windows: path.as_os_str().encode_wide().collect(),
-                }
-            }
-        }
-
-        fn into_path(self) -> PathBuf {
-            match self {
-                Self::Text(text) => text.into(),
-                #[cfg(unix)]
-                Self::Unix { unix } => {
-                    use std::os::unix::ffi::OsStringExt;
-                    std::ffi::OsString::from_vec(unix).into()
-                }
-                #[cfg(windows)]
-                Self::Windows { windows } => {
-                    use std::os::windows::ffi::OsStringExt;
-                    std::ffi::OsString::from_wide(&windows).into()
-                }
-            }
-        }
-    }
-
-    pub fn serialize<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
-        paths
-            .iter()
-            .map(|path| Encoded::from_path(path))
-            .collect::<Vec<_>>()
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<PathBuf>, D::Error> {
-        Vec::<Encoded>::deserialize(deserializer)
-            .map(|paths| paths.into_iter().map(Encoded::into_path).collect())
-    }
+fn unwatched_delay(elapsed: Duration) -> Duration {
+    UNWATCHED_INTERVAL.max(elapsed.saturating_mul(2))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     #[test]
     fn settings_round_trip_and_replace() {
@@ -654,6 +814,146 @@ mod tests {
         ));
         assert_eq!(pending.roots, BTreeSet::from([PathBuf::from("files")]));
         assert!(!pending.all);
+        assert!(!record_event(
+            event("unrelated-sibling"),
+            &[],
+            &roots,
+            &mut pending
+        ));
+        let removal = notify::Event::new(EventKind::Remove(notify::event::RemoveKind::Folder))
+            .add_path(PathBuf::from("files"));
+        assert!(record_event(Ok(removal), &[], &roots, &mut pending));
+        assert!(pending.all);
+    }
+
+    #[test]
+    fn watcher_tracks_files_and_directories_and_recovers_a_missing_configured_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let local = dir.path().join("local");
+        let offline = dir.path().join("disconnected");
+        fs::create_dir(&local).unwrap();
+        fs::write(local.join("local-first.txt"), b"proof").unwrap();
+        let removed_during_scan = local.join("deleted-during-initial.txt");
+        fs::write(&removed_during_scan, b"proof").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            let worker = {
+                let (state, cancel, removed_during_scan) = (&state, &cancel, &removed_during_scan);
+                scope.spawn(move || {
+                    let mut removed = false;
+                    run_background_with_events(state, cancel, |event| {
+                        if !removed
+                            && matches!(&event, BackgroundEvent::Progress(progress)
+                                if progress.visible && progress.current_path.is_some())
+                        {
+                            let index = Index::open_read_only(&db_path(state)).unwrap();
+                            if index.contains_path(removed_during_scan).unwrap() {
+                                fs::remove_file(removed_during_scan).unwrap();
+                                removed = true;
+                            }
+                        }
+                        let _ = send.send(event);
+                    })
+                    .unwrap();
+                })
+            };
+            struct StopOnDrop<'a>(&'a AtomicBool);
+            impl Drop for StopOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let stop = StopOnDrop(&cancel);
+            let event = |predicate: &dyn Fn(BackgroundEvent) -> bool| {
+                let until = Instant::now() + Duration::from_secs(8);
+                loop {
+                    let event = receive
+                        .recv_timeout(until.saturating_duration_since(Instant::now()))
+                        .expect("watcher did not report the expected update");
+                    if predicate(event) {
+                        break;
+                    }
+                }
+            };
+            let complete = |event| matches!(event, BackgroundEvent::Updated(Some(_)));
+            let settings = Settings {
+                roots: vec![local.clone(), offline.clone()],
+            };
+            save_settings(&state, &settings).unwrap();
+            event(&|event| {
+                matches!(event, BackgroundEvent::Unavailable(roots)
+                    if roots.iter().any(|(path, _)| path == &offline))
+            });
+            event(&complete);
+            let observed = background_status(&state).unwrap().unwrap();
+            assert!(observed.progress.is_none());
+            assert_eq!(observed.report.unwrap().roots, 1);
+            assert_eq!(observed.unavailable[0].0, offline);
+            assert!(observed.updated_at.is_some());
+            assert!(observed.report_updated_at.is_some());
+            let reader = Index::open_read_only(&db_path(&state)).unwrap();
+            assert!(!removed_during_scan.exists());
+            assert_eq!(reader.search("local-first", 10).unwrap().len(), 1);
+            assert_eq!(reader.stats().unwrap().roots, 1);
+            if !reader
+                .search("deleted-during-initial", 10)
+                .unwrap()
+                .is_empty()
+            {
+                event(&|_| {
+                    reader
+                        .search("deleted-during-initial", 10)
+                        .unwrap()
+                        .is_empty()
+                });
+            }
+
+            let old = local.join("local-first.txt");
+            let moved = local.join("new-file-name.txt");
+            fs::rename(&old, &moved).unwrap();
+            event(&|_| {
+                reader.search("local-first", 10).unwrap().is_empty()
+                    && reader.search("new-file-name", 10).unwrap().len() == 1
+            });
+            fs::remove_file(&moved).unwrap();
+            event(&|_| reader.search("new-file-name", 10).unwrap().is_empty());
+
+            let folder = local.join("old-directory");
+            let renamed = local.join("new-directory");
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("deep-item.txt"), b"proof").unwrap();
+            event(&|_| reader.search("deep-item", 10).unwrap().len() == 1);
+            fs::rename(&folder, &renamed).unwrap();
+            event(&|_| {
+                let hits = reader.search("deep-item", 10).unwrap();
+                hits.len() == 1 && hits[0].path.ends_with("new-directory/deep-item.txt")
+            });
+            fs::remove_dir_all(&renamed).unwrap();
+            event(&|_| reader.search("deep-item", 10).unwrap().is_empty());
+
+            fs::create_dir(&offline).unwrap();
+            fs::write(offline.join("reconnected.txt"), b"proof").unwrap();
+            event(
+                &|event| matches!(event, BackgroundEvent::Unavailable(roots) if roots.is_empty()),
+            );
+            event(&|_| reader.search("reconnected", 10).unwrap().len() == 1);
+            fs::remove_dir_all(&offline).unwrap();
+            event(&|event| {
+                complete(event)
+                    && reader.search("reconnected", 10).unwrap().is_empty()
+                    && reader.stats().unwrap().roots == 1
+            });
+            assert_eq!(load_settings(&state).unwrap(), settings);
+
+            request_refresh(&state).unwrap();
+            event(&complete);
+            drop(stop);
+            worker.join().unwrap();
+        });
+        assert!(background_status(&state).unwrap().is_none());
     }
 
     #[cfg(windows)]

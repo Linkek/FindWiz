@@ -158,6 +158,87 @@ fn failed_or_cancelled_replacement_preserves_visible_index() {
 }
 
 #[test]
+fn first_scan_is_searchable_midscan_and_restarts_after_interruption() {
+    let (_temp, base) = fixture();
+    let root = base.join("files");
+    fs::create_dir(&root).unwrap();
+    for i in 0..200 {
+        file(root.join(format!("live-proof-{i:04}.txt")));
+    }
+    let db = base.join("index.sqlite");
+    let cancel = AtomicBool::new(false);
+    let mut writer = Index::open(&db).unwrap();
+    let reader = Index::open_read_only(&db).unwrap();
+    let before = reader.revision().unwrap();
+    let mut partial = Vec::new();
+    let result = writer.rebuild_live(std::slice::from_ref(&root), &cancel, |progress| {
+        if progress.visible {
+            assert!(progress.current_path.as_ref().unwrap().starts_with(&root));
+            assert_eq!(progress.directories, 1);
+            assert!((1..200).contains(&progress.entries));
+            assert_eq!(reader.stats().unwrap().entries, progress.entries);
+            assert_ne!(before, reader.revision().unwrap());
+            partial = reader.search("proof", 200).unwrap();
+            assert_eq!(partial.len() as u64, progress.entries);
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    assert!(matches!(result, Err(IndexError::Cancelled)));
+    drop(writer);
+
+    let removed = &partial[0].path;
+    fs::remove_file(removed).unwrap();
+    file(root.join("new-after-stop.txt"));
+    let mut writer = Index::open(&db).unwrap();
+    cancel.store(false, Ordering::Relaxed);
+    assert!(matches!(
+        writer.apply_file_changes(std::slice::from_ref(removed), &cancel),
+        Err(IndexError::IncompleteIndex)
+    ));
+    let mut recovered_midscan = false;
+    let report = writer
+        .rebuild_live(std::slice::from_ref(&root), &cancel, |progress| {
+            if progress.visible && progress.entries < 200 {
+                recovered_midscan = true;
+                assert!(!reader.contains_path(removed).unwrap());
+            }
+        })
+        .unwrap();
+    assert!(recovered_midscan);
+    assert_eq!(report.entries, 200);
+    assert_eq!(reader.search("proof", 200).unwrap().len(), 199);
+    assert_eq!(reader.search("after-stop", 10).unwrap().len(), 1);
+}
+
+#[test]
+fn a_superseded_initial_scan_cannot_write_into_the_winning_snapshot() {
+    let (_temp, base) = fixture();
+    let first = base.join("first");
+    let second = base.join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    for i in 0..200 {
+        file(first.join(format!("first-only-{i:04}.txt")));
+    }
+    file(second.join("second-only.txt"));
+    let db = base.join("index.sqlite");
+    let cancel = AtomicBool::new(false);
+    let mut writer = Index::open(&db).unwrap();
+    let mut competing = Index::open(&db).unwrap();
+    let result = writer.rebuild_live(&[first], &cancel, |progress| {
+        if progress.visible {
+            competing
+                .rebuild_live(std::slice::from_ref(&second), &cancel, |_| {})
+                .unwrap();
+        }
+    });
+    assert!(matches!(result, Err(IndexError::Superseded)));
+    assert_eq!(competing.roots().unwrap(), vec![second]);
+    assert_eq!(competing.search("only", 10).unwrap().len(), 1);
+    assert!(!competing.search("second-only", 10).unwrap().is_empty());
+}
+
+#[test]
 fn apply_file_creates_edits_deletes_and_a_pair_of_rename_endpoints() {
     let (_temp, base) = fixture();
     let root = base.join("scan");

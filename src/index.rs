@@ -1,5 +1,10 @@
-//! Local filename index. Readers see a committed snapshot while another connection
-//! builds its replacement. File contents are never opened.
+//! Local filename index. The first scan publishes batches; subsequent rebuilds
+//! keep the last complete snapshot available. File contents are never opened.
+
+pub(crate) mod boundary;
+mod live;
+use boundary::Mounts;
+pub use live::IndexProgress;
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -18,6 +23,7 @@ use caseless::Caseless;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Statement, TransactionBehavior, params,
 };
+use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 const APPLICATION_ID: i32 = 0x4649_4e44;
@@ -54,6 +60,8 @@ pub enum IndexError {
     UnsupportedDatabase,
     Root { path: PathBuf, source: io::Error },
     UnknownRoot(PathBuf),
+    IncompleteIndex,
+    Superseded,
     Cancelled,
     TimedOut,
 }
@@ -76,6 +84,8 @@ impl fmt::Display for IndexError {
                 write!(out, "Unable to index {}: {source}", path.display())
             }
             Self::UnknownRoot(path) => write!(out, "No indexed folder at {}", path.display()),
+            Self::IncompleteIndex => write!(out, "The initial indexing pass is incomplete"),
+            Self::Superseded => write!(out, "A newer indexing pass replaced this scan"),
             Self::Cancelled => write!(out, "Cancelled"),
             Self::TimedOut => write!(out, "The search exceeded its time limit"),
         }
@@ -122,7 +132,7 @@ pub struct IndexStats {
 
 /// A successfully committed scan. Errors within roots are summarized here;
 /// if a root itself cannot be read, the previous snapshot is retained.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RebuildReport {
     pub roots: usize,
     pub entries: u64,
@@ -137,7 +147,7 @@ pub enum FileChanges {
 }
 
 impl RebuildReport {
-    fn issue(&mut self, path: &Path, error: impl fmt::Display) {
+    pub(crate) fn issue(&mut self, path: &Path, error: impl fmt::Display) {
         self.skipped += 1;
         if self.issues.len() < MAX_ISSUES {
             self.issues.push(format!("{} — {error}", path.display()));
@@ -186,6 +196,7 @@ impl Index {
         if mode != "wal" && mode != "memory" {
             db.pragma_update(None, "journal_mode", "WAL")?;
         }
+        db.execute_batch(live::SCAN_STATE_SCHEMA)?;
         Ok(Self { db, excluded: None })
     }
 
@@ -244,6 +255,13 @@ impl Index {
         )?)
     }
 
+    /// Compare successive values from the same reader to detect commits by other connections.
+    pub fn revision(&self) -> Result<i64, IndexError> {
+        Ok(self
+            .db
+            .pragma_query_value(None, "data_version", |row| row.get(0))?)
+    }
+
     /// Check exact membership of a stored native path in the current snapshot.
     pub fn contains_path(&self, path: &Path) -> Result<bool, IndexError> {
         Ok(self
@@ -252,16 +270,16 @@ impl Index {
             .query_row([path_bytes(path)], |row| row.get(0))?)
     }
 
-    /// Replace all configured roots and entries in a single transaction.
+    /// Publish an initial index in batches, or replace a complete index atomically.
     pub fn rebuild(
         &mut self,
         roots: &[PathBuf],
         cancel: &AtomicBool,
     ) -> Result<RebuildReport, IndexError> {
-        self.rebuild_with_progress(roots, cancel, |_| {})
+        self.rebuild_live(roots, cancel, |_| {})
     }
 
-    /// Report cumulative entry counts periodically while building a replacement.
+    /// Replace all roots atomically and report the cumulative entry count periodically.
     pub fn rebuild_with_progress(
         &mut self,
         roots: &[PathBuf],
@@ -274,33 +292,13 @@ impl Index {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "INSERT INTO name_search(name_search) VALUES('delete-all'); DELETE FROM roots;",
-        )?;
-        let mut report = RebuildReport {
-            roots: roots.len(),
-            ..Default::default()
-        };
-        for root in &roots {
-            check_cancel(cancel)?;
-            tx.execute("INSERT INTO roots(path) VALUES(?1)", [path_bytes(root)])?;
-            let id = tx.last_insert_rowid();
-            let before = report.entries;
-            scan_root(
-                &tx,
-                id,
-                root,
-                &configured,
-                cancel,
-                &mut report,
-                &mut progress,
-            )?;
-            let count = (report.entries - before) as i64;
-            tx.execute(
-                "UPDATE roots SET entry_count=?1 WHERE id=?2",
-                params![count, id],
-            )?;
-        }
+        let report = rebuild_snapshot(&tx, &roots, &configured, cancel, &mut |sample| {
+            if sample.entry.is_some() && sample.report.entries.is_multiple_of(1024) {
+                progress(sample.report.entries);
+            }
+            Ok(())
+        })?;
+        live::complete_scan(&tx)?;
         check_cancel(cancel)?;
         tx.commit()?;
         progress(report.entries);
@@ -318,6 +316,7 @@ impl Index {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        live::require_complete(&tx)?;
         let id = tx
             .query_row(
                 "SELECT id FROM roots WHERE path=?1",
@@ -326,14 +325,9 @@ impl Index {
             )
             .optional()?
             .ok_or_else(|| IndexError::UnknownRoot(root.clone()))?;
-        let paths = {
-            let mut statement = tx.prepare("SELECT path FROM roots")?;
-            statement
-                .query_map([], |row| read_path(row, 0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut configured = ConfiguredRoots::default();
-        for path in paths {
+        let paths = stored_roots(&tx)?;
+        let mut configured = ConfiguredRoots::new();
+        for (_, path) in paths {
             if let Ok(id) = root_id(&path) {
                 configured.directories.insert(id);
             }
@@ -350,15 +344,18 @@ impl Index {
             roots: 1,
             ..Default::default()
         };
-        scan_root(
-            &tx,
-            id,
-            &root,
-            &configured,
-            cancel,
-            &mut report,
-            &mut |_| {},
-        )?;
+        let mut directories = 0;
+        {
+            let mut writer = EntryWriter::new(&tx)?;
+            scan_root(
+                &root,
+                &configured,
+                cancel,
+                &mut report,
+                &mut directories,
+                &mut |sample| insert_sample(&mut writer, id, sample),
+            )?;
+        }
         tx.execute(
             "UPDATE roots SET entry_count=?1 WHERE id=?2",
             params![report.entries as i64, id],
@@ -383,8 +380,10 @@ impl Index {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        live::require_complete(&tx)?;
         let mut roots = stored_roots(&tx)?;
         roots.sort_unstable_by_key(|(_, path)| std::cmp::Reverse(path.as_os_str().len()));
+        let mounts = Mounts::read();
         let mut seen = HashSet::new();
         let mut changed = 0;
         {
@@ -408,6 +407,12 @@ impl Index {
                     // instead of silently losing an in-scope change.
                     return Ok(FileChanges::RebuildRequired);
                 };
+                if mounts.crosses_mount(root, &path) {
+                    if old.is_some() {
+                        return Ok(FileChanges::RebuildRequired);
+                    }
+                    continue;
+                }
                 if path == *root
                     || old
                         .as_ref()
@@ -418,9 +423,16 @@ impl Index {
                 let Some(name) = path.file_name() else {
                     return Ok(FileChanges::RebuildRequired);
                 };
-                let parent = open_root(path.parent().unwrap());
-                let kind = match parent.and_then(|parent| parent.symlink_metadata(name)) {
-                    Ok(metadata) => Some(metadata_kind(&metadata)),
+                let parent = path.parent().unwrap();
+                let parent = open_scoped_parent(root, parent);
+                let kind = match parent.and_then(|parent| {
+                    parent
+                        .map(|parent| parent.symlink_metadata(name))
+                        .transpose()
+                }) {
+                    Ok(Some(metadata)) => Some(metadata_kind(&metadata)),
+                    Ok(None) if old.is_none() => continue,
+                    Ok(None) => return Ok(FileChanges::RebuildRequired),
                     Err(error)
                         if error.kind() == io::ErrorKind::NotFound
                             && root_id_if_accessible(root) =>
@@ -773,6 +785,17 @@ pub(crate) fn normalize_root(path: &Path) -> Result<PathBuf, IndexError> {
     Ok(path)
 }
 
+pub(crate) fn readable_root(path: &Path) -> Result<PathBuf, IndexError> {
+    let path = normalize_root(path)?;
+    let _entries = open_root(&path)
+        .and_then(|dir| dir.entries())
+        .map_err(|source| IndexError::Root {
+            path: path.clone(),
+            source,
+        })?;
+    Ok(path)
+}
+
 fn absolute_path(path: &Path) -> Result<PathBuf, IndexError> {
     let error = |source| IndexError::Root {
         path: path.to_path_buf(),
@@ -797,11 +820,11 @@ fn absolute_path(path: &Path) -> Result<PathBuf, IndexError> {
     Ok(path.components().collect())
 }
 
-#[derive(Default)]
 struct ConfiguredRoots {
     paths: HashSet<PathBuf>,
     directories: HashSet<(u64, u64)>,
     excluded: Option<ExcludedDirectory>,
+    mounts: Mounts,
 }
 
 #[derive(Clone)]
@@ -822,6 +845,15 @@ impl ExcludedDirectory {
 }
 
 impl ConfiguredRoots {
+    fn new() -> Self {
+        Self {
+            paths: HashSet::new(),
+            directories: HashSet::new(),
+            excluded: None,
+            mounts: Mounts::read(),
+        }
+    }
+
     fn ignore(&mut self, excluded: Option<&ExcludedDirectory>) {
         if let Some(excluded) = excluded {
             self.excluded = Some(excluded.clone());
@@ -833,7 +865,7 @@ fn normalized_roots(
     roots: &[PathBuf],
     cancel: &AtomicBool,
 ) -> Result<(Vec<PathBuf>, ConfiguredRoots), IndexError> {
-    let mut configured = ConfiguredRoots::default();
+    let mut configured = ConfiguredRoots::new();
     let mut normalized = Vec::new();
     for root in roots {
         check_cancel(cancel)?;
@@ -874,13 +906,98 @@ fn open_root(path: &Path) -> io::Result<Dir> {
     Ok(dir)
 }
 
-struct Scan<'a, 'db> {
-    root_id: i64,
+#[cfg(unix)]
+fn open_scoped_parent(root: &Path, parent: &Path) -> io::Result<Option<Dir>> {
+    let relative = parent
+        .strip_prefix(root)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mut dir = open_root(root)?;
+    let device = dir.dir_metadata()?.dev();
+    for component in relative.components() {
+        dir = dir.open_dir_nofollow(component.as_os_str())?;
+        if dir.dir_metadata()?.dev() != device {
+            return Ok(None);
+        }
+    }
+    Ok(Some(dir))
+}
+
+#[cfg(not(unix))]
+fn open_scoped_parent(_root: &Path, parent: &Path) -> io::Result<Option<Dir>> {
+    open_root(parent).map(Some)
+}
+
+struct Scan<'a> {
     configured: &'a ConfiguredRoots,
     cancel: &'a AtomicBool,
     report: &'a mut RebuildReport,
-    progress: &'a mut dyn FnMut(u64),
-    writer: EntryWriter<'db>,
+    directories: &'a mut u64,
+    visit: &'a mut dyn FnMut(ScanSample<'_>) -> Result<(), IndexError>,
+}
+
+struct ScanSample<'a> {
+    path: &'a Path,
+    entry: Option<(&'a str, EntryKind)>,
+    report: &'a RebuildReport,
+    directories: u64,
+}
+
+fn reset_entries(db: &Connection) -> Result<(), IndexError> {
+    db.execute_batch(
+        "INSERT INTO name_search(name_search) VALUES('delete-all'); DELETE FROM roots;",
+    )?;
+    Ok(())
+}
+
+fn rebuild_snapshot(
+    db: &Connection,
+    roots: &[PathBuf],
+    configured: &ConfiguredRoots,
+    cancel: &AtomicBool,
+    visit: &mut dyn FnMut(ScanSample<'_>) -> Result<(), IndexError>,
+) -> Result<RebuildReport, IndexError> {
+    reset_entries(db)?;
+    let mut report = RebuildReport {
+        roots: roots.len(),
+        ..Default::default()
+    };
+    let mut directories = 0;
+    let mut writer = EntryWriter::new(db)?;
+    for root in roots {
+        check_cancel(cancel)?;
+        db.execute("INSERT INTO roots(path) VALUES(?1)", [path_bytes(root)])?;
+        let id = db.last_insert_rowid();
+        let before = report.entries;
+        scan_root(
+            root,
+            configured,
+            cancel,
+            &mut report,
+            &mut directories,
+            &mut |sample| {
+                if let Some((key, kind)) = sample.entry {
+                    writer.insert(id, sample.path, key, kind)?;
+                }
+                visit(sample)
+            },
+        )?;
+        db.execute(
+            "UPDATE roots SET entry_count=?1 WHERE id=?2",
+            params![(report.entries - before) as i64, id],
+        )?;
+    }
+    Ok(report)
+}
+
+fn insert_sample(
+    writer: &mut EntryWriter<'_>,
+    id: i64,
+    sample: ScanSample<'_>,
+) -> Result<(), IndexError> {
+    if let Some((key, kind)) = sample.entry {
+        writer.insert(id, sample.path, key, kind)?;
+    }
+    Ok(())
 }
 
 struct EntryWriter<'db> {
@@ -914,13 +1031,12 @@ impl<'db> EntryWriter<'db> {
 }
 
 fn scan_root(
-    db: &Connection,
-    root_id: i64,
     path: &Path,
     configured: &ConfiguredRoots,
     cancel: &AtomicBool,
     report: &mut RebuildReport,
-    progress: &mut dyn FnMut(u64),
+    directories: &mut u64,
+    visit: &mut dyn FnMut(ScanSample<'_>) -> Result<(), IndexError>,
 ) -> Result<(), IndexError> {
     let error = |source| IndexError::Root {
         path: path.to_path_buf(),
@@ -938,17 +1054,16 @@ fn scan_root(
     }
     let entries = root.entries().map_err(error)?;
     let mut scan = Scan {
-        root_id,
         configured,
         cancel,
         report,
-        progress,
-        writer: EntryWriter::new(db)?,
+        directories,
+        visit,
     };
     scan.walk(&root, entries, &mut path.to_path_buf(), &mut vec![id])
 }
 
-impl Scan<'_, '_> {
+impl Scan<'_> {
     fn walk(
         &mut self,
         dir: &Dir,
@@ -956,6 +1071,13 @@ impl Scan<'_, '_> {
         path: &mut PathBuf,
         ancestors: &mut Vec<(u64, u64)>,
     ) -> Result<(), IndexError> {
+        *self.directories += 1;
+        (self.visit)(ScanSample {
+            path,
+            entry: None,
+            report: self.report,
+            directories: *self.directories,
+        })?;
         for entry in entries {
             check_cancel(self.cancel)?;
             let entry = match entry {
@@ -982,11 +1104,12 @@ impl Scan<'_, '_> {
         path: &mut PathBuf,
         ancestors: &mut Vec<(u64, u64)>,
     ) -> Result<(), IndexError> {
-        if self
-            .configured
-            .excluded
-            .as_ref()
-            .is_some_and(|excluded| excluded.contains(path))
+        if self.configured.mounts.is_mount(path)
+            || self
+                .configured
+                .excluded
+                .as_ref()
+                .is_some_and(|excluded| excluded.contains(path))
         {
             return Ok(());
         }
@@ -1000,6 +1123,10 @@ impl Scan<'_, '_> {
         let child = if kind == EntryKind::Directory {
             match open_child(dir, name, ancestors) {
                 Ok((child, id)) => {
+                    #[cfg(unix)]
+                    if id.0 != ancestors[0].0 {
+                        return Ok(());
+                    }
                     if self
                         .configured
                         .excluded
@@ -1025,11 +1152,13 @@ impl Scan<'_, '_> {
             None
         };
         let key = search_key(&name.to_string_lossy());
-        self.writer.insert(self.root_id, path, &key, kind)?;
         self.report.entries += 1;
-        if self.report.entries.is_multiple_of(1024) {
-            (self.progress)(self.report.entries);
-        }
+        (self.visit)(ScanSample {
+            path,
+            entry: Some((&key, kind)),
+            report: self.report,
+            directories: *self.directories,
+        })?;
 
         let Some((child, id)) = child else {
             return Ok(());

@@ -1,6 +1,6 @@
 <h1 align="center"><img src="assets/findwiz.svg" width="48" height="48" alt=""><br>FindWiz</h1>
 <p align="center"><strong>Find that file.</strong></p>
-<p align="center">Indexed filename search for Windows, macOS, and Linux. Choose the folders to index, then look up a file from your desktop or terminal.</p>
+<p align="center">Indexed filename search for Windows, macOS, and Linux. Choose the drives and folders to index, then look up a file from your desktop or terminal.</p>
 <p align="center">
   <a href="https://github.com/Linkek/FindWiz/releases/latest"><strong>Download FindWiz</strong></a>
   · <a href="https://linkek.github.io/FindWiz/">Try the search demo</a>
@@ -32,7 +32,7 @@ Download the script for your system and compare its hash with the release manife
 | Windows x64 | [install.ps1](https://github.com/Linkek/FindWiz/releases/latest/download/install.ps1) | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` |
 | macOS and Linux | [install.sh](https://github.com/Linkek/FindWiz/releases/latest/download/install.sh) | `sh ./install.sh` |
 
-To select a release, pass `-Version v0.1.1` on Windows or `--version v0.1.1` on macOS and Linux. On Windows, pass `-Interactive` to show the setup wizard.
+To select a release, pass `-Version v0.2.0` on Windows or `--version v0.2.0` on macOS and Linux. On Windows, pass `-Interactive` to show the setup wizard.
 
 On Linux, the shell installer adds a desktop launcher and installs both executables in `~/.local/bin`. On macOS, it installs the app in `~/Applications` and links the CLI in `~/.local/bin`.
 
@@ -51,11 +51,21 @@ Compare the downloaded file’s SHA-256 hash with the entry for that filename in
 
 ## Search your files
 
-1. Open FindWiz and choose the folders you want to search. Indexing time depends on how many entries the folders contain and how quickly they can be read.
-2. Enter part of a filename or folder name. The search is case-insensitive, and the results include locations.
-3. Keep FindWiz’s background indexer running to pick up changes, or rebuild the index on demand. Enable startup if you want indexing to resume after you sign in.
+1. **Choose where to search.** On first launch, select one or more local or network drives. You can also use **Suggested folders**, **Browse…**, or enter an absolute folder path and choose **Add**. On Windows you can enter a UNC share such as `\\NAS\Documents`. On macOS or Linux, connect to the share in your operating system and choose its mounted directory.
+2. **Start indexing and search.** Choose **Start indexing**, then enter part of a filename or folder name. Search is case-insensitive. Results appear as entries are indexed. The footer shows the entry, folder, and skip counts and the location being scanned.
+3. **Manage your sources.** Open **Settings** and use **Search sources** to change what FindWiz indexes, then choose **Save sources**. Use **Rebuild index** to rescan your saved sources. To start over, remove all sources and choose **Clear index**.
 
-The desktop app and CLI share a local index for your account. FindWiz indexes names and stores file locations without opening file contents.
+The desktop app and CLI share a local index for your account. FindWiz records names and file locations without opening file contents. Saved sources load automatically when FindWiz opens. The indexer watches for changes while it runs and refreshes sources periodically when it cannot watch them. A rebuild keeps the existing results available while the new index is prepared.
+
+If a drive or share is offline, click the offline count in the footer to see which sources to reconnect. On macOS and Linux, enable **Keep the index updated after I sign in** in **Settings** to start indexing in the background when you sign in.
+
+### Quick search on Windows
+
+Press **Ctrl+Shift+K** or click the FindWiz icon in the Windows notification area. Type to search, use the arrow keys to select a result, and press **Enter** to open it. Press **Esc** or switch to another window to dismiss quick search.
+
+In **Settings** under **Global shortcut**, choose **Change shortcut**, type a combination such as `Ctrl+Alt+K`, and choose **Save shortcut**. If the combination is in use, FindWiz keeps the previous shortcut. Choose **Reset shortcut** to restore the default.
+
+Choose **Open FindWiz** in quick search or from the notification-area icon’s right-click menu to show the full window. Closing that window leaves FindWiz running in the notification area. Choose **Quit FindWiz** from the icon’s menu to exit. Enable **Start FindWiz when I sign in** in **Settings** to start FindWiz in the notification area after you sign in to Windows.
 
 ### Search from your desktop launcher
 

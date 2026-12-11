@@ -3,19 +3,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::SystemTime;
 
 use eframe::egui;
-use findwiz::index::{Index, IndexStats, RebuildReport, SearchHit};
-use findwiz::service::{self, Settings};
+use findwiz::index::{Index, IndexStats, SearchHit};
+use findwiz::service::{self, BackgroundEvent, BackgroundStatus, Settings};
+
+use super::drives::{self, DriveRoot};
 
 const RESULT_LIMIT: usize = 250;
 
 pub(super) enum Event {
-    Started(Result<(PathBuf, Settings, Vec<PathBuf>), String>),
+    Started(Result<(PathBuf, Settings), String>),
+    SuggestedFolders(Vec<PathBuf>),
+    Drives(Vec<DriveRoot>),
     Overview(Result<Overview, String>),
     Search(u64, Result<SearchResult, String>),
-    SettingsSaved(Settings),
-    Rebuilt(Result<RebuildReport, String>),
+    SettingsSaved(SystemTime, Result<Settings, String>),
+    RefreshRequested(Result<(), String>),
+    IndexActivity(BackgroundEvent),
+    WatcherStopped(Result<(), String>),
     Login(Result<bool, String>),
     Picked(Option<PathBuf>),
     Opened(Result<(), String>),
@@ -25,7 +32,8 @@ pub(super) enum Event {
 
 pub(super) struct Overview {
     pub(super) stats: IndexStats,
-    pub(super) roots: Vec<PathBuf>,
+    pub(super) revision: Option<i64>,
+    pub(super) background: Option<BackgroundStatus>,
 }
 
 pub(super) struct SearchResult {
@@ -34,7 +42,9 @@ pub(super) struct SearchResult {
 }
 
 enum Request {
-    Overview,
+    Overview {
+        external_watcher: bool,
+    },
     Search {
         generation: u64,
         query: String,
@@ -79,11 +89,13 @@ impl Workers {
                 service::state_dir()
                     .and_then(|directory| {
                         let settings = service::load_settings(&directory)?;
-                        Ok((directory, settings, service::suggested_roots()))
+                        Ok((directory, settings))
                     })
                     .map_err(|error| error.to_string()),
             )
         });
+        delivery.job(|| Event::SuggestedFolders(service::suggested_roots()));
+        delivery.job(|| Event::Drives(drives::discover_roots()));
         delivery.job(|| Event::Login(service::login_state().map_err(|error| error.to_string())));
         Self {
             delivery,
@@ -101,8 +113,12 @@ impl Workers {
             let mut index = None;
             while let Ok(request) = receive.recv() {
                 match request {
-                    Request::Overview => {
-                        delivery.send(Event::Overview(overview(&mut index, &directory)));
+                    Request::Overview { external_watcher } => {
+                        delivery.send(Event::Overview(overview(
+                            &mut index,
+                            &directory,
+                            external_watcher,
+                        )));
                     }
                     Request::Search {
                         generation,
@@ -120,13 +136,14 @@ impl Workers {
                 }
             }
         });
-        self.overview();
     }
 
-    pub(super) fn overview(&self) {
-        if let Some(requests) = &self.requests {
-            let _ = requests.send(Request::Overview);
-        }
+    pub(super) fn overview(&self, external_watcher: bool) -> bool {
+        self.requests.as_ref().is_some_and(|requests| {
+            requests
+                .send(Request::Overview { external_watcher })
+                .is_ok()
+        })
     }
 
     pub(super) fn search(
@@ -146,29 +163,42 @@ impl Workers {
         })
     }
 
-    pub(super) fn rebuild(
-        &self,
-        directory: PathBuf,
-        settings: Settings,
-        save: bool,
-        cancelled: Arc<AtomicBool>,
-    ) {
+    pub(super) fn save_sources(&self, directory: PathBuf, settings: Settings) {
+        self.delivery.job(move || {
+            Event::SettingsSaved(
+                SystemTime::now(),
+                service::save_settings(&directory, &settings)
+                    .map(|()| settings)
+                    .map_err(|error| error.to_string()),
+            )
+        });
+    }
+
+    pub(super) fn request_refresh(&self, directory: PathBuf) {
+        self.delivery.job(move || {
+            Event::RefreshRequested(
+                service::request_refresh(&directory).map_err(|error| error.to_string()),
+            )
+        });
+    }
+
+    pub(super) fn watch(&self, directory: PathBuf, cancelled: Arc<AtomicBool>) {
         let delivery = self.delivery.clone();
         thread::spawn(move || {
-            if save {
-                if let Err(error) = service::save_settings(&directory, &settings) {
-                    delivery.send(Event::Rebuilt(Err(format!(
-                        "Could not save your folders. {error}"
-                    ))));
-                    return;
+            let result = service::run_background_with_events(&directory, &cancelled, |event| {
+                if !cancelled.load(Ordering::Relaxed) {
+                    delivery.send(Event::IndexActivity(event));
                 }
-                delivery.send(Event::SettingsSaved(Settings {
-                    roots: settings.roots.clone(),
-                }));
-            }
-            let result = service::refresh_once(&directory, &settings.roots, &cancelled);
-            delivery.send(Event::Rebuilt(result.map_err(|error| error.to_string())));
+            });
+            delivery.send(Event::WatcherStopped(
+                result.map_err(|error| error.to_string()),
+            ));
         });
+    }
+
+    pub(super) fn discover_drives(&self) {
+        self.delivery
+            .job(|| Event::Drives(drives::discover_roots()));
     }
 
     pub(super) fn pick_folder(&self) {
@@ -226,19 +256,28 @@ fn get_index<'a>(
     Ok(index.as_ref())
 }
 
-fn overview(index: &mut Option<Index>, directory: &Path) -> Result<Overview, String> {
+fn overview(
+    index: &mut Option<Index>,
+    directory: &Path,
+    external_watcher: bool,
+) -> Result<Overview, String> {
+    let background = if external_watcher {
+        service::background_status(directory).ok().flatten()
+    } else {
+        None
+    };
     let Some(index) = get_index(index, directory)? else {
         return Ok(Overview {
-            stats: IndexStats {
-                roots: 0,
-                entries: 0,
-            },
-            roots: Vec::new(),
+            stats: IndexStats::default(),
+            revision: None,
+            background,
         });
     };
     Ok(Overview {
+        // Read this before the snapshot stats so a racing commit is visible on the next poll.
+        revision: Some(index.revision().map_err(|error| error.to_string())?),
         stats: index.stats().map_err(|error| error.to_string())?,
-        roots: index.roots().map_err(|error| error.to_string())?,
+        background,
     })
 }
 
@@ -271,11 +310,38 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let directory = fixture.path().join("unconfigured");
         let mut index = None;
-        let stats = overview(&mut index, &directory).unwrap();
+        let stats = overview(&mut index, &directory, false).unwrap();
         assert_eq!(stats.stats, IndexStats::default());
-        assert!(stats.roots.is_empty());
+        assert!(stats.revision.is_none());
         let results = search(&mut index, &directory, "name", &AtomicBool::new(false)).unwrap();
         assert!(results.hits.is_empty());
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn a_read_only_worker_observes_commits_from_an_independent_index_writer() {
+        let fixture = tempfile::tempdir().unwrap();
+        let directory = fixture.path().join("state");
+        let root = fixture.path().join("selected");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        service::prepare_state_dir(&directory).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut writer = Index::open(&service::db_path(&directory)).unwrap();
+        writer
+            .rebuild(std::slice::from_ref(&root), &cancel)
+            .unwrap();
+        let mut reader = None;
+        let before = overview(&mut reader, &directory, false).unwrap();
+        let path = root.join("new-match.txt");
+        std::fs::write(&path, "fixture").unwrap();
+        writer
+            .apply_file_changes(std::slice::from_ref(&path), &cancel)
+            .unwrap();
+        let after = overview(&mut reader, &directory, false).unwrap();
+        assert_ne!(before.revision, after.revision);
+        let found = search(&mut reader, &directory, "new-match", &cancel).unwrap();
+        assert_eq!(found.hits.len(), 1);
+        assert_eq!(found.hits[0].path, path);
     }
 }
