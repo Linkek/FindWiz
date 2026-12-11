@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
 use super::{Settings, db_path_for, load_settings, write_atomic, write_settings_file};
@@ -39,19 +40,23 @@ pub(super) fn relocate(dir: &Path, current: &Settings, next: &Settings) -> io::R
     }
 
     validate_destination(&destination, next.index_directory.is_some())?;
-    let source_stamp = file_stamp(&source)?;
+    let source_stamp = SourceStamp::read(&source)?;
     if source_stamp.is_none() && (current.index_directory.is_some() || has_sidecars(&source)?) {
         return Err(unavailable(&source));
     }
 
+    let source_revision_unchanged;
     let mut undo = if source_stamp.is_some() {
         validate_sidecars(&source)?;
         let mut reader = Index::open_read_only(&source).map_err(io::Error::other)?;
+        let revision = reader.revision().map_err(io::Error::other)?;
         reader
             .compact_into(&destination, Arc::new(AtomicBool::new(false)))
             .map_err(io::Error::other)?;
+        source_revision_unchanged = reader.revision().is_ok_and(|after| after == revision);
         Rollback::new(&destination)?
     } else {
+        source_revision_unchanged = false;
         // Reserve the pathname before opening SQLite, including when another
         // independent profile is concurrently selecting this same folder.
         drop(
@@ -77,8 +82,9 @@ pub(super) fn relocate(dir: &Path, current: &Settings, next: &Settings) -> io::R
     undo.published = true;
 
     if let Some(stamp) = source_stamp {
-        let safely_removed =
-            sync_directory(dir).is_ok() && retire_source(&source, &stamp).unwrap_or(false);
+        let safely_removed = source_revision_unchanged
+            && sync_directory(dir).is_ok()
+            && retire_source(&source, &stamp).unwrap_or(false);
         if !safely_removed && let Ok(note) = serde_json::to_vec(&Encoded::from_path(&source)) {
             let _ = write_atomic(&dir.join(RETAINED_COPY), &note);
         }
@@ -271,6 +277,34 @@ struct FileStamp {
     modified: SystemTime,
 }
 
+struct SourceStamp {
+    database: FileStamp,
+    wal: Option<FileStamp>,
+}
+
+impl SourceStamp {
+    fn read(path: &Path) -> io::Result<Option<Self>> {
+        let Some(database) = file_stamp(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            database,
+            wal: file_stamp(&sidecar(path, "-wal"))?,
+        }))
+    }
+
+    fn matches(&self, path: &Path) -> io::Result<bool> {
+        let Some(current) = Self::read(path)? else {
+            return Ok(false);
+        };
+        // A read-only SQLite connection may create an empty WAL as it opens
+        // the database. It cannot add any committed pages to that file.
+        let same_wal = self.wal == current.wal
+            || (self.wal.is_none() && current.wal.is_some_and(|file| file.len == 0));
+        Ok(self.database == current.database && same_wal)
+    }
+}
+
 fn file_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
     let Some(identity) = file_identity(path)? else {
         return Ok(None);
@@ -338,39 +372,45 @@ fn remove_if_unchanged(path: &Path, identity: &Identity) -> io::Result<bool> {
     Ok(true)
 }
 
-fn retire_source(path: &Path, stamp: &FileStamp) -> io::Result<bool> {
-    if file_stamp(path)?.as_ref() != Some(stamp) {
+fn retire_source(path: &Path, stamp: &SourceStamp) -> io::Result<bool> {
+    if !stamp.matches(path)? || exists(&sidecar(path, "-journal"))? {
         return Ok(false);
     }
-    if has_sidecars(path)? {
-        validate_sidecars(path)?;
-        // SQLite can leave empty reader-created WAL and shared memory files.
-        // Retire these with SQLite's own locks and without migrating the old
-        // database. Preserve the copy if a genuine write journal remains.
-        let wal = sidecar(path, "-wal");
-        if fs::metadata(&wal).is_ok_and(|metadata| metadata.len() > 0)
-            || exists(&sidecar(path, "-journal"))?
-        {
-            return Ok(false);
-        }
-        let old = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
+    validate_sidecars(path)?;
+    let old = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(io::Error::other)?;
+    old.busy_timeout(Duration::ZERO).map_err(io::Error::other)?;
+    old.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(io::Error::other)?;
-        old.busy_timeout(Duration::ZERO).map_err(io::Error::other)?;
-        let mode = old
-            .query_row("PRAGMA journal_mode=DELETE", [], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(io::Error::other)?;
-        if mode != "delete" {
-            return Ok(false);
-        }
+    // Load the existing WAL in normal locking mode first so SQLite maps and
+    // can remove its shared-memory file during the mode transition.
+    old.query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))
+        .map_err(io::Error::other)?;
+    // Recheck the snapshot under SQLite's exclusive lock. Closing after a
+    // failed check must leave the WAL alone.
+    old.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE")
+        .map_err(io::Error::other)?;
+    if !stamp.matches(path)? {
+        return Ok(false);
     }
-    remove_if_unchanged(path, &stamp.identity)
+    old.execute_batch("COMMIT").map_err(io::Error::other)?;
+    // This transition checkpoints committed pages and removes SQLite's
+    // sidecars. A busy reader or full source disk leaves the source in place.
+    let mode = old
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(io::Error::other)?;
+    if mode != "delete" {
+        return Ok(false);
+    }
+    drop(old);
+    remove_if_unchanged(path, &stamp.database.identity)
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
@@ -433,6 +473,59 @@ mod tests {
         (fixture, state, settings)
     }
 
+    fn write_wal(path: &Path, sql: &str) {
+        let writer = Connection::open(path).unwrap();
+        writer
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer.execute_batch(sql).unwrap();
+        drop(writer);
+        assert!(fs::metadata(sidecar(path, "-wal")).unwrap().len() > 0);
+    }
+
+    const CREATE_WAL_ROW: &str = "CREATE TABLE move_fixture (message TEXT);
+                                INSERT INTO move_fixture VALUES ('committed before move');";
+
+    #[test]
+    fn relocation_copies_wal_only_rows_and_reclaims_the_idle_source() {
+        let (fixture, state, settings) = indexed_fixture();
+        let source = configured_db_path(&state).unwrap();
+        let before = fs::read(&source).unwrap();
+        write_wal(&source, CREATE_WAL_ROW);
+        assert_eq!(fs::read(&source).unwrap(), before);
+        let next = Settings {
+            index_directory: Some(fixture.path().to_owned()),
+            ..settings
+        };
+        save_settings(&state, &next).unwrap();
+        assert!(!source.exists());
+        assert!(!has_sidecars(&source).unwrap());
+        assert!(retained_copy(&state).unwrap().is_none());
+        let destination = configured_db_path(&state).unwrap();
+        let reader =
+            Connection::open_with_flags(&destination, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let message: String = reader
+            .query_row("SELECT message FROM move_fixture", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(message, "committed before move");
+    }
+
+    #[test]
+    fn cleanup_preserves_a_wal_that_changed_since_the_snapshot() {
+        let (_fixture, state, _) = indexed_fixture();
+        let source = configured_db_path(&state).unwrap();
+        write_wal(&source, CREATE_WAL_ROW);
+        let stamp = SourceStamp::read(&source).unwrap().unwrap();
+        let database = fs::read(&source).unwrap();
+        write_wal(&source, "INSERT INTO move_fixture VALUES ('new commit');");
+        let wal = sidecar(&source, "-wal");
+        let current_wal = fs::read(&wal).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), database);
+        assert!(!retire_source(&source, &stamp).unwrap());
+        assert_eq!(fs::read(&wal).unwrap(), current_wal);
+    }
+
     #[test]
     fn move_retires_idle_wal_and_copies_searchable_snapshot() {
         let (fixture, state, settings) = indexed_fixture();
@@ -482,6 +575,7 @@ mod tests {
     fn a_reader_with_an_active_snapshot_keeps_the_old_copy() {
         let (fixture, state, settings) = indexed_fixture();
         let source = configured_db_path(&state).unwrap();
+        write_wal(&source, CREATE_WAL_ROW);
         let reader =
             Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         reader.execute_batch("BEGIN").unwrap();
