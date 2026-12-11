@@ -42,6 +42,7 @@ plutil -lint "$contents/Info.plist"
 codesign --force --sign - --timestamp=none "$contents/MacOS/findwiz-cli"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --deep --strict "$app"
+tar -czf "$output/findwiz-macos-$platform.tar.gz" -C "$stage" FindWiz.app
 ln -s /Applications "$stage/Applications"
 
 hdiutil create -ov -volname FindWiz -srcfolder "$stage" -fs HFS+ -format UDZO \

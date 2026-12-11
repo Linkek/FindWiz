@@ -75,7 +75,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dbus-x11 desktop-file-utils dpkg-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libglib2.0-bin libgtk-3-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev xvfb xauth xdotool
+          sudo apt-get install -y --no-install-recommends rpm rpm2cpio cpio dbus-x11 desktop-file-utils dpkg-dev libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libglib2.0-bin libgtk-3-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev xvfb xauth xdotool
       - name: Check release version
         shell: bash
         run: |
@@ -114,6 +114,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           bash packaging/linux/package.sh "$FINDWIZ_VERSION" "target/$FINDWIZ_TARGET/release" target/release-notices target/dist
+          bash packaging/linux/rpm.sh "$FINDWIZ_VERSION" target/dist
           bash packaging/linux/test.sh "$FINDWIZ_VERSION" target/dist
       - name: Build and verify macOS disk image
         if: runner.os == 'macOS'
@@ -127,9 +128,30 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  universal:
+    name: Universal macOS disk image
+    needs: native
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: findwiz-native-macos-*
+          path: dist
+          merge-multiple: true
+      - run: bash packaging/macos/universal.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: findwiz-universal
+          path: dist/findwiz-macos-universal.dmg
+          if-no-files-found: error
+          retention-days: 14
+
   release:
     name: Publish checked packages
-    needs: native
+    needs: [native, universal]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -141,7 +163,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: findwiz-native-*
+          pattern: findwiz-*
           path: dist
           merge-multiple: true
       - name: Verify the asset set and create checksums
@@ -149,6 +171,10 @@ jobs:
           cp install.ps1 install.sh dist/
           cd dist
           assets=(
+            findwiz-linux-x64.rpm
+            findwiz-macos-universal.dmg
+            findwiz-macos-intel.tar.gz
+            findwiz-macos-apple-silicon.tar.gz
             findwiz-linux-x64.deb
             findwiz-linux-x64.tar.gz
             findwiz-macos-apple-silicon.dmg
@@ -160,6 +186,11 @@ jobs:
           )
           diff -u <(printf '%s\n' "${assets[@]}" | LC_ALL=C sort) <(printf '%s\n' * | LC_ALL=C sort)
           sha256sum "${assets[@]}" > SHA256SUMS
+          for asset in "${assets[@]}" SHA256SUMS; do
+            for guide in ../README.md ../site/index.html "../docs/releases/${GITHUB_REF_NAME#v}.md"; do
+              grep -Fq "/$asset" "$guide" || { echo "Missing download link for $asset in $guide" >&2; exit 1; }
+            done
+          done
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}

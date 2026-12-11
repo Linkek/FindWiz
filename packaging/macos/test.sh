@@ -14,6 +14,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+mkdir "$stage/archive"
+tar -xzf "$output/findwiz-macos-$platform.tar.gz" -C "$stage/archive"
+codesign --verify --deep --strict "$stage/archive/FindWiz.app"
+python3 "$repo/packaging/test-cli.py" "$stage/archive/FindWiz.app/Contents/MacOS/findwiz-cli" "$version"
+
 mkdir "$stage/mount"
 hdiutil attach -nobrowse -readonly -mountpoint "$stage/mount" "$output/findwiz-macos-$platform.dmg"
 app="$stage/mount/FindWiz.app"
