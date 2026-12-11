@@ -41,6 +41,9 @@ const CHANGE_SHORTCUT: u32 = WM_APP + 2;
 const STOP_RESIDENT: u32 = WM_APP + 3;
 const RETRY_ICON: usize = 1;
 const SHORTCUT_INPUT: &str = "findwiz_shortcut_input";
+const MENU_SEARCH: usize = 1;
+const MENU_OPEN: usize = 2;
+const MENU_QUIT: usize = 3;
 
 enum Event {
     QuickSearch { from_tray: bool },
@@ -436,16 +439,16 @@ impl Native {
             if menu.is_null() {
                 return;
             }
-            AppendMenuW(menu, MF_STRING, 1, w!("Quick search"));
-            AppendMenuW(menu, MF_STRING, 2, w!("Open FindWiz"));
+            AppendMenuW(menu, MF_STRING, MENU_SEARCH, w!("Quick search"));
+            AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open FindWiz"));
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, 3, w!("Quit FindWiz"));
+            AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit FindWiz"));
             let mut cursor = POINT::default();
             GetCursorPos(&mut cursor);
             SetForegroundWindow(self.hwnd);
-            let action = TrackPopupMenu(
+            TrackPopupMenu(
                 menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                TPM_RIGHTBUTTON,
                 cursor.x,
                 cursor.y,
                 0,
@@ -454,12 +457,6 @@ impl Native {
             );
             PostMessageW(self.hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
-            match action {
-                1 => self.send(Event::QuickSearch { from_tray: true }),
-                2 => self.send(Event::Open(String::new())),
-                3 => self.send(Event::Quit),
-                _ => {}
-            }
         }
     }
 }
@@ -483,6 +480,15 @@ unsafe extern "system" fn window_message(
                         state.send(Event::QuickSearch { from_tray: true });
                     }
                     WM_CONTEXTMENU | WM_RBUTTONUP => state.menu(),
+                    _ => {}
+                }
+                return 0;
+            }
+            WM_COMMAND if lparam == 0 => {
+                match wparam {
+                    MENU_SEARCH => state.send(Event::QuickSearch { from_tray: true }),
+                    MENU_OPEN => state.send(Event::Open(String::new())),
+                    MENU_QUIT => state.send(Event::Quit),
                     _ => {}
                 }
                 return 0;
