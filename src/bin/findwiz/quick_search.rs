@@ -199,6 +199,11 @@ impl Session {
 
     fn show(&mut self, ui: &mut egui::Ui) {
         if self.closing {
+            ui.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
             return;
         }
         let context = ui.ctx().clone();
@@ -206,6 +211,11 @@ impl Session {
             ui.input(|input| (input.focused, input.viewport().close_requested()));
         let escape = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
         if should_close || escape || (!focused && self.had_focus && !self.request_focus) {
+            ui.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
             self.send(&context, Action::Dismiss);
             return;
         }

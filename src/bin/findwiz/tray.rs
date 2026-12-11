@@ -40,6 +40,7 @@ const TRAY_MESSAGE: u32 = WM_APP + 1;
 const CHANGE_SHORTCUT: u32 = WM_APP + 2;
 const STOP_RESIDENT: u32 = WM_APP + 3;
 const RETRY_ICON: usize = 1;
+const SHORTCUT_INPUT: &str = "findwiz_shortcut_input";
 
 enum Event {
     QuickSearch { from_tray: bool },
@@ -61,8 +62,13 @@ pub(super) struct Resident {
     shortcut: Shortcut,
     shortcut_error: Option<String>,
     shortcut_pending: bool,
-    shortcut_edit: Option<String>,
+    shortcut_edit: Option<ShortcutEdit>,
     icon_ready: bool,
+}
+
+struct ShortcutEdit {
+    text: String,
+    request_focus: bool,
 }
 
 /// Returns None after handing the launch request to the existing session resident.
@@ -115,6 +121,16 @@ impl Resident {
             && unsafe { PostMessageW(self.hwnd as HWND, CHANGE_SHORTCUT, 0, 0) } != 0;
         if !self.shortcut_pending {
             self.shortcut_error = Some("The notification icon is unavailable.".into());
+        }
+    }
+
+    fn finish_shortcut_edit(&mut self, context: &egui::Context) {
+        if self.shortcut_edit.take().is_some() {
+            context.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
         }
     }
 }
@@ -548,7 +564,7 @@ impl FindWiz {
                 Event::Shortcut(shortcut, error) => {
                     resident.shortcut = shortcut;
                     if error.is_none() {
-                        resident.shortcut_edit = None;
+                        resident.finish_shortcut_edit(context);
                     }
                     resident.shortcut_error = error;
                     resident.shortcut_pending = false;
@@ -559,7 +575,7 @@ impl FindWiz {
         let close_to_tray =
             context.input(|input| input.viewport().close_requested()) && resident.icon_ready;
         if close_to_tray {
-            resident.shortcut_edit = None;
+            resident.finish_shortcut_edit(context);
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         // Eframe shows the root after its initial Glow frame regardless of its
@@ -585,7 +601,7 @@ impl FindWiz {
             return;
         };
         self.quick_search.dismiss(context);
-        resident.shortcut_edit = None;
+        resident.finish_shortcut_edit(context);
         resident.hide_after_first_paint = false;
         use egui::ViewportCommand as Command;
         context.send_viewport_cmd(Command::Visible(true));
@@ -612,14 +628,19 @@ impl FindWiz {
             return;
         };
         ui.label(egui::RichText::new("Global shortcut").strong());
-        let input_id = egui::Id::new("findwiz_shortcut_input");
-        if let Some(text) = &mut resident.shortcut_edit {
+        if let Some(editor) = &mut resident.shortcut_edit {
             let enabled = !resident.shortcut_pending;
-            let edit = wiz_ui::text_edit(ui, text)
-                .id(input_id)
-                .desired_width(150.0)
-                .hint_text("Ctrl+Shift+K");
-            let edit = ui.add_enabled(enabled, edit);
+            let edit = ui
+                .add_enabled_ui(enabled, |ui| {
+                    wiz_ui::text_edit(ui, &mut editor.text)
+                        .id(egui::Id::new(SHORTCUT_INPUT))
+                        .desired_width(150.0)
+                        .hint_text("Ctrl+Shift+K")
+                        .show(ui)
+                })
+                .inner;
+            let mut state = edit.state;
+            let edit = edit.response;
             edit.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::TextEdit,
@@ -627,6 +648,16 @@ impl FindWiz {
                     "Shortcut combination",
                 )
             });
+            if std::mem::take(&mut editor.request_focus) {
+                edit.request_focus();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(editor.text.chars().count()),
+                    )));
+                state.store(ui.ctx(), edit.id);
+            }
             let mut save =
                 edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             let mut cancel = false;
@@ -639,11 +670,11 @@ impl FindWiz {
                     .clicked();
             });
             if cancel {
-                resident.shortcut_edit = None;
+                resident.finish_shortcut_edit(ui.ctx());
                 resident.shortcut_error = None;
                 ui.ctx().request_repaint();
             } else if enabled && save {
-                if let Some(shortcut) = Shortcut::parse(text) {
+                if let Some(shortcut) = Shortcut::parse(&editor.text) {
                     resident.set_shortcut(shortcut);
                 } else {
                     resident.shortcut_error = Some(
@@ -662,8 +693,10 @@ impl FindWiz {
                     .clicked()
                 {
                     resident.shortcut_error = None;
-                    resident.shortcut_edit = Some(resident.shortcut.to_string());
-                    ui.memory_mut(|memory| memory.request_focus(input_id));
+                    resident.shortcut_edit = Some(ShortcutEdit {
+                        text: resident.shortcut.to_string(),
+                        request_focus: true,
+                    });
                     ui.ctx().request_repaint();
                     return;
                 }
