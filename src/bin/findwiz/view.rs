@@ -457,7 +457,7 @@ impl FindWiz {
                 );
             }
             if self.progress.is_none()
-                && ui.available_width() > 266.0
+                && ui.available_width() > 290.0
                 && self
                     .results
                     .as_ref()
@@ -465,14 +465,19 @@ impl FindWiz {
             {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let command = if cfg!(target_os = "macos") {
-                        "⌘"
+                        "Cmd+"
                     } else {
                         "Ctrl+"
                     };
-                    ui.label(
-                        RichText::new(format!("↑ ↓ Select    Enter Open    {command}Enter Reveal"))
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Up/Down Select · Enter Open · {command}Enter Reveal"
+                            ))
                             .color(MUTED)
                             .small(),
+                        )
+                        .truncate(),
                     );
                 });
             }
@@ -820,11 +825,8 @@ fn drive_card(
     selected: bool,
     offline: Option<&str>,
 ) -> bool {
-    let (rect, response) = ui
-        .push_id(&drive.path, |ui| {
-            ui.allocate_exact_size(vec2(width, 65.0), Sense::click())
-        })
-        .inner;
+    let (_, rect) = ui.allocate_space(vec2(width, 65.0));
+    let response = ui.interact(rect, ui.make_persistent_id(&drive.path), Sense::click());
     let (icon, kind) = match drive.kind {
         DriveKind::Local => (Glyph::Drive, "Local drive"),
         DriveKind::Network => (Glyph::Network, "Network drive"),
@@ -861,21 +863,16 @@ fn drive_card(
             icon,
             ACCENT,
         );
-        let labels = Rect::from_min_max(rect.min + vec2(43.0, 10.0), rect.max - vec2(23.0, 8.0));
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(labels)
-                .layout(Layout::top_down(Align::Min)),
-            |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.add(egui::Label::new(RichText::new(&drive.label).strong()).truncate());
-                let (detail, color) = if offline.is_some() {
-                    ("Offline", AMBER)
-                } else {
-                    (kind, MUTED)
-                };
-                ui.add(egui::Label::new(RichText::new(detail).small().color(color)).truncate());
-            },
+        let detail = if offline.is_some() {
+            RichText::new("Offline").small().color(AMBER)
+        } else {
+            RichText::new(kind).small().color(MUTED)
+        };
+        paint_labels(
+            ui,
+            Rect::from_min_max(rect.min + vec2(43.0, 10.0), rect.max - vec2(23.0, 8.0)),
+            RichText::new(&drive.label).strong(),
+            detail,
         );
         if selected {
             let origin = rect.right_top() + vec2(-19.0, 12.0);
@@ -944,11 +941,8 @@ fn windows_search_controls(
 }
 
 pub(super) fn result_row(ui: &mut Ui, hit: &SearchHit, selected: bool, index: usize) -> Response {
-    let (rect, row) = ui
-        .push_id(index, |ui| {
-            ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click())
-        })
-        .inner;
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 52.0));
+    let row = ui.interact(rect, ui.make_persistent_id(index), Sense::click());
     let path = hit.path.to_string_lossy();
     let name = hit
         .path
@@ -988,29 +982,33 @@ pub(super) fn result_row(ui: &mut Ui, hit: &SearchHit, selected: bool, index: us
             icon,
             tone,
         );
-        let labels = Rect::from_min_max(rect.min + vec2(41.0, 7.0), rect.max - vec2(10.0, 5.0));
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(labels)
-                .layout(Layout::top_down(Align::Min)),
-            |ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.add(
-                    egui::Label::new(RichText::new(name.as_ref()).strong())
-                        .truncate()
-                        .sense(Sense::hover()),
-                );
-                ui.add(
-                    egui::Label::new(RichText::new(location.as_ref()).small().color(MUTED))
-                        .truncate()
-                        .sense(Sense::hover()),
-                );
-            },
+        paint_labels(
+            ui,
+            Rect::from_min_max(rect.min + vec2(41.0, 7.0), rect.max - vec2(10.0, 5.0)),
+            RichText::new(name.as_ref()).strong(),
+            RichText::new(location.as_ref()).small().color(MUTED),
         );
     }
     row.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, path.as_ref()));
     row.on_hover_text(path.as_ref())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_labels(ui: &Ui, rect: Rect, title: RichText, detail: RichText) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let layout = |text| {
+        egui::WidgetText::from(text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            rect.width(),
+            egui::TextStyle::Body,
+        )
+    };
+    let title = layout(title);
+    let detail_position = rect.min + vec2(0.0, title.rect.height() + 3.0);
+    let color = ui.visuals().text_color();
+    painter.galley(rect.min, title, color);
+    painter.galley(detail_position, layout(detail), color);
 }
 
 fn card() -> Frame {
@@ -1105,6 +1103,123 @@ fn glyph(ui: &Ui, rect: Rect, glyph: Glyph, color: Color32) {
                 painter.circle_stroke(point(x, 0.82), 2.7, stroke);
             }
             painter.circle_stroke(point(0.5, 0.2), 3.1, stroke);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_cards_wrap_without_overlapping_and_select_from_their_full_rectangles() {
+        let drives: Vec<_> = (0..8)
+            .map(|index| DriveRoot {
+                path: std::env::temp_dir().join(format!("test-drive-{index}")),
+                label: format!("Long drive label that is truncated within the card {index}"),
+                kind: if index % 2 == 0 {
+                    DriveKind::Local
+                } else {
+                    DriveKind::Network
+                },
+                network_path: None,
+            })
+            .collect();
+        let options = SourceOptions {
+            drives: Some(&drives),
+            suggested: &[],
+            unavailable: &[],
+            picker_open: false,
+            show_drive_paths: false,
+        };
+        for (window_width, columns) in [(480.0, 2), (900.0, 5)] {
+            let context = egui::Context::default();
+            configure(&context);
+            let mut sources = SourceSelection::default();
+            let draw = |sources: &mut SourceSelection, events| {
+                context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            vec2(window_width, 540.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show_inside(ui, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                drive_controls(ui, sources, &options);
+                            });
+                        });
+                    },
+                )
+            };
+            draw(&mut sources, Vec::new());
+            let output = draw(&mut sources, Vec::new());
+            let cards: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Rect(shape) if shape.fill == SURFACE && shape.rect.height() == 65.0 => {
+                        Some(shape.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cards.len(), drives.len());
+            for (index, card) in cards.iter().enumerate() {
+                let column = index % columns;
+                let row_start = index - column;
+                assert_eq!(card.top(), cards[row_start].top());
+                assert_eq!(card.left(), cards[column].left());
+                assert!(card.right() <= window_width);
+                for previous in &cards[..index] {
+                    assert!(
+                        !card.intersects(*previous),
+                        "{card:?} intersects {previous:?}"
+                    );
+                }
+            }
+            for index in [0, 1, columns] {
+                let card = cards[index];
+                let pos = pos2(card.right() - 8.0, card.center().y);
+                for pressed in [true, false] {
+                    draw(
+                        &mut sources,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+                assert_eq!(sources.roots.last(), Some(&drives[index].path));
+            }
+            assert_eq!(sources.roots.len(), 3);
+        }
+    }
+
+    #[test]
+    fn result_row_labels_do_not_change_interaction_spacing() {
+        let context = egui::Context::default();
+        let mut rows = Vec::new();
+        context.run_ui(egui::RawInput::default(), |ui| {
+            for index in 0..3 {
+                let hit = SearchHit {
+                    path: PathBuf::from("a long directory name".repeat(4))
+                        .join(format!("file-{index}.txt")),
+                    kind: EntryKind::File,
+                };
+                rows.push(result_row(ui, &hit, false, index).rect);
+            }
+        });
+        for pair in rows.windows(2) {
+            assert!(pair[0].bottom() < pair[1].top());
         }
     }
 }
