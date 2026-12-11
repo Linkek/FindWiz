@@ -1,0 +1,37 @@
+[package]
+name = "findwiz"
+version = "0.1.0"
+edition = "2024"
+default-run = "findwiz"
+description = "Fast local file name search"
+license-file = "LICENSE"
+repository = "https://github.com/Linkek/FindWiz"
+homepage = "https://linkek.github.io/FindWiz/"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:rfd"]
+
+[[bin]]
+name = "findwiz"
+path = "src/bin/findwiz.rs"
+required-features = ["desktop"]
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+cap-std = "4.0"
+cap-fs-ext = "4.0"
+caseless = "0.2"
+unicode-normalization = "0.1"
+eframe = { version = "0.34.3", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+rfd = { version = "0.17.2", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+fs2 = "0.4"
+notify = "8"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_Search"] }
+winreg = "0.55"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
