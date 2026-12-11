@@ -33,7 +33,7 @@ The desktop app and CLI share a local index for your account. FindWiz indexes na
 
 **Windows.** The installer registers a Start menu shortcut you can find with **Win+S**. To make an existing local folder eligible for taskbar file results, explicitly include it in Windows Search. Windows maintains that index and controls when those results appear. [Windows Search setup and permissions](docs/windows-search.md)
 
-**GNOME.** Install the Debian package and build your FindWiz index. Open Activities with the Super key and type a filename. If FindWiz doesn’t appear in results, check **Settings → Search** and enable FindWiz. Sign out and back in if GNOME needs to reload the provider. Activities searches the existing FindWiz index.
+**GNOME.** Install the Debian package and build your FindWiz index. Open Activities with the Super key and type part of a filename. FindWiz searches the existing index for that phrase, ignoring case. If FindWiz doesn’t appear in results, check **Settings → Search** and enable FindWiz. Sign out and back in if GNOME needs to reload the provider.
 
 ## Command line
 

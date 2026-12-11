@@ -1,5 +1,19 @@
 # FindWiz search measurements
 
+## Windows CLI results
+
+FindWiz 0.1.0 and ripgrep 15.2.0 ran on Windows 11 Pro build 26200 with a Ryzen 5 3600, 32 GiB of RAM and an NVMe NTFS volume. FindWiz indexed 100,000 empty files and 500 folders in 1.47 seconds and used 45.0 MiB of local state. The times below are wall-clock milliseconds. Each search starts a fresh process.
+
+| Workload | Matches | FindWiz first pass | Ripgrep first pass | FindWiz warm median | Ripgrep warm median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Absent substring | 0 | 25.1 | 80.7 | 15.1 | 77.5 |
+| Unique substring | 1 | 22.0 | 83.2 | 17.7 | 82.0 |
+| Sparse substring | 100 | 24.8 | 79.5 | 20.0 | 78.6 |
+| Common substring | 1,000 | 49.2 | 80.1 | 28.0 | 77.9 |
+| Two-character substring | 1 | 36.6 | 80.9 | 29.1 | 74.6 |
+
+The separate watcher check on Windows found a creation, rename and deletion after 356 ms in a small fixture. That check uses the background process and polls the CLI for the completed update.
+
 ## Reproduce the CLI comparison
 
 Build the release CLI and run the acceptance script with Python 3 and ripgrep on the path. Set `--cli` to the release executable in your Cargo target directory. On Windows the executable is named `findwiz-cli.exe`.
@@ -19,3 +33,23 @@ Use `--fixture-parent` to select an existing directory on the filesystem you wan
 - The timer includes launching and waiting for every subprocess and capturing its output. The first pass follows fixture creation and the FindWiz index build. Warm medians use a new set of processes for each of seven repetitions with the two products alternating order. Filesystem caches are left in their operating system state throughout, including during the first pass.
 
 The comparison represents repeated command-line searches on one fixture. Results depend on filesystem, directory shape, cache state, commonness of the search text, process start time and output size. Other persistent filename indexes, desktop keystroke latency, physical cold-cache runs and file-content search are outside its scope.
+
+## Search engine with one million indexed entries
+
+The release Rust benchmark on the same Windows host creates 1,000,001 synthetic rows through the production SQLite writer. Building and checkpointing took 25.78 seconds. The 538.3 MiB database reopened in 1.53 ms with the filesystem cache warm. This fixture generates database rows directly and times queries through the same engine as the app and CLI. Each query limits results to 80 and runs 15 times on an open database connection.
+
+| Operation | Median | Maximum |
+| --- | ---: | ---: |
+| Selective Unicode substring, one match | 0.468 ms | 2.81 ms |
+| Broad prefix, 80 results | 0.094 ms | 0.216 ms |
+| Broad substring, 80 results | 0.325 ms | 0.805 ms |
+| Absent single-character query | 367 ms | 401 ms |
+| Atomic update for one actual file rename | 1.31 ms | 2.36 ms |
+
+FindWiz uses a trigram index for substring searches with at least three case-folded characters. One- and two-character substrings can require scanning names after the engine looks for exact and prefix results. The absent single-character query measures that scan across this fixture.
+
+```sh
+FINDWIZ_BENCH_ENTRIES=1000000 FINDWIZ_BENCH_DIR=/path/to/scratch \
+  cargo test --release --lib --no-default-features --locked \
+  benchmark_persistent_search_and_file_deltas -- --ignored --nocapture
+```

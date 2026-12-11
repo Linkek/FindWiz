@@ -85,6 +85,16 @@ def check_fixture(cli, workspace):
     make_files(named_directory, ["nested.txt"])
     make_files(ignored_directory, ["ignored-token.log"])
     (primary / ".gitignore").write_text(".ignored/\n", encoding="utf-8")
+    unix_checks = []
+    if os.name == "posix":
+        external = workspace / "outside"
+        external.mkdir()
+        make_files(external, ["outside-boundary-marker.txt"])
+        (primary / "directory-link").symlink_to(external, target_is_directory=True)
+    if sys.platform.startswith("linux"):
+        native_path = os.path.join(os.fsencode(primary), b"raw-\xff-filename.txt")
+        with open(native_path, "xb"):
+            pass
 
     random_source = random.Random(212)
     for batch in range(13):
@@ -95,7 +105,7 @@ def check_fixture(cli, workspace):
             extension = random_source.choice((".txt", ".csv", ".PDF", ".log", ""))
             (folder / f"{adjective}_{item:03}{extension}").touch()
 
-    entries = [(path, "directory" if path.is_dir() else "file")
+    entries = [(path, "symlink" if path.is_symlink() else "directory" if path.is_dir() else "file")
                for root in (primary, secondary) for path in root.rglob("*")]
     build = findwiz(cli, state_dir, "index", primary, secondary)
     if build["roots"] != 2 or build["skipped"] != 0:
@@ -109,6 +119,17 @@ def check_fixture(cli, workspace):
     for query in queries:
         check_hits(actual_hits(search(cli, state_dir, query)),
                    expected_hits(entries, query), repr(query))
+    if os.name == "posix":
+        check_hits(actual_hits(search(cli, state_dir, "directory-link")),
+                   {(path_key(primary / "directory-link"), "symlink")}, "symlink entry")
+        check_hits(actual_hits(search(cli, state_dir, "outside-boundary-marker")), set(),
+                   "symlink traversal boundary")
+        unix_checks.append("symlink boundary")
+    if sys.platform.startswith("linux"):
+        native = search(cli, state_dir, "raw-")
+        if len(native) != 1 or bytes(native[0]["path_bytes"]) != native_path:
+            raise AssertionError(f"Expected a lossless native filename in the CLI JSON: {native}")
+        unix_checks.append("lossless native Unix filename")
 
     ranked = search(cli, state_dir, "rank-me", 3)
     if len(ranked) != 3 or Path(ranked[0]["path"]).name != "rank-me":
@@ -149,7 +170,7 @@ def check_fixture(cli, workspace):
             "checks": ["literal basename matching", "canonical Unicode caseless matching",
                        "files and directories", "multiple roots", "hidden and ignored entries",
                        "ranking and stable limits", "rebuild after rename and deletion",
-                       "root replacement", "root alias deduplication and overlapping roots"]}
+                       "root replacement", "root alias deduplication and overlapping roots"] + unix_checks}
 
 
 def wait_for(predicate, description, timeout=15):

@@ -385,10 +385,10 @@ impl Index {
                 let old = existing_entry(&tx, &path)?;
                 let Some((root_id, root)) = roots.iter().find(|(_, root)| path.starts_with(root))
                 else {
-                    if old.is_some() {
-                        return Ok(FileChanges::RebuildRequired);
-                    }
-                    continue;
+                    // A notifier can use a different spelling of a root or
+                    // report a change to an ancestor. Let the caller reconcile
+                    // instead of silently losing an in-scope change.
+                    return Ok(FileChanges::RebuildRequired);
                 };
                 if path == *root
                     || old
@@ -980,7 +980,7 @@ fn entry_kind(entry: &DirEntry) -> io::Result<EntryKind> {
 }
 
 fn metadata_kind(metadata: &Metadata) -> EntryKind {
-    if metadata.is_symlink() || is_reparse_point(metadata) {
+    if metadata.is_symlink() || (metadata.is_dir() && is_reparse_point(metadata)) {
         EntryKind::Symlink
     } else if metadata.is_dir() {
         EntryKind::Directory
