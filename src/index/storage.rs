@@ -2,9 +2,11 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, OpenFlags, Transaction};
 
 use super::{
     APPLICATION_ID, Index, IndexError, SCHEMA_VERSION, check_cancel, database_path,
@@ -55,6 +57,27 @@ fn path_key(path: &[u8]) -> i64 {
     hash as i64
 }
 
+pub(super) fn upgrade_v1(tx: Transaction<'_>, database: &Path) -> Result<(), IndexError> {
+    let upgrade = || -> rusqlite::Result<()> {
+        tx.execute_batch("DROP INDEX entries_by_path;")?;
+        tx.execute_batch(PATH_LOOKUP_SCHEMA)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()
+    };
+    upgrade().map_err(|error| {
+        if error.sqlite_error_code() != Some(rusqlite::ErrorCode::DiskFull) {
+            return error.into();
+        }
+        IndexError::DatabasePath {
+            path: database.to_owned(),
+            source: io::Error::new(
+                io::ErrorKind::StorageFull,
+                "The index upgrade needs more free space. Free space or choose an index folder on another drive.",
+            ),
+        }
+    })
+}
+
 impl Index {
     /// Write a compact copy of the current snapshot to a new file.
     ///
@@ -95,7 +118,7 @@ impl Index {
             .into_temp_path();
         if database_version(&self.db)? == (APPLICATION_ID, 1) {
             let original = staging.path().join("original.sqlite");
-            vacuum_copy(&mut self.db, &original, Arc::clone(&cancel))?;
+            copy_legacy_pages(&self.db, &original, &cancel)?;
             let mut upgraded = Self::open(&original)?;
             vacuum_copy(&mut upgraded.db, &output, Arc::clone(&cancel))?;
         } else {
@@ -112,6 +135,50 @@ impl Index {
             .persist_noclobber(&destination)
             .map_err(|error| path_error(error.error))?;
         Ok(())
+    }
+}
+
+fn copy_legacy_pages(db: &Connection, path: &Path, cancel: &AtomicBool) -> Result<(), IndexError> {
+    check_cancel(cancel)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut staged = Connection::open_with_flags(path, flags)?;
+    // Keep a consistent source snapshot between page batches. For a database
+    // in WAL mode, this includes committed pages still in the WAL.
+    let snapshot = db.unchecked_transaction()?;
+    snapshot.query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))?;
+    let backup = Backup::new(&snapshot, &mut staged)?;
+    finish_backup(&backup, cancel)
+}
+
+fn finish_backup(backup: &Backup<'_, '_>, cancel: &AtomicBool) -> Result<(), IndexError> {
+    let mut busy_attempts = 0;
+    loop {
+        check_cancel(cancel)?;
+        let step = backup.step(4_096)?;
+        if step == StepResult::Done {
+            return check_cancel(cancel);
+        }
+        if step == StepResult::More {
+            busy_attempts = 0;
+            continue;
+        }
+        busy_attempts += 1;
+        if busy_attempts == 20 {
+            let code = if step == StepResult::Locked {
+                rusqlite::ffi::SQLITE_LOCKED
+            } else {
+                rusqlite::ffi::SQLITE_BUSY
+            };
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("The source index is busy. Try moving the index again.".into()),
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -256,10 +323,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_copy_can_cancel_after_writing_a_page_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("old.sqlite");
+        let staging = dir.path().join("staging.sqlite");
+        write_v1(&source, &dir.path().join("root"), 512);
+        let source = Index::open_read_only(&source).unwrap();
+        let mut staged = Connection::open(staging).unwrap();
+        let backup = Backup::new(&source.db, &mut staged).unwrap();
+        assert_eq!(backup.step(1).unwrap(), StepResult::More);
+        assert!(backup.progress().remaining < backup.progress().pagecount);
+        assert!(matches!(
+            finish_backup(&backup, &AtomicBool::new(true)),
+            Err(IndexError::Cancelled)
+        ));
+        drop(backup);
+        assert_eq!(database_version(&staged).unwrap(), (0, 0));
+    }
+
+    #[test]
     fn compact_copy_reclaims_space_and_keeps_v1_source_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("old.sqlite");
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let output = {
             use std::os::unix::ffi::OsStringExt;
             let folder = dir
@@ -268,11 +354,29 @@ mod tests {
             std::fs::create_dir(&folder).unwrap();
             folder.join("compact.sqlite")
         };
-        #[cfg(not(unix))]
-        let output = dir.path().join("compact.sqlite");
+        #[cfg(not(target_os = "linux"))]
+        let output = {
+            let folder = dir.path().join("Café — index");
+            std::fs::create_dir(&folder).unwrap();
+            folder.join("compact.sqlite")
+        };
         let cancelled = dir.path().join("cancelled.sqlite");
-        write_v1(&source, &dir.path().join("root"), 512);
+        let root = dir.path().join("root");
+        write_v1(&source, &root, 512);
+        let mut writer = Connection::open(&source).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
         let before = std::fs::read(&source).unwrap();
+        let wal_entry = root.join("committed-σ-in-WAL.txt");
+        let tx = writer.transaction().unwrap();
+        EntryWriter::new(&tx)
+            .unwrap()
+            .insert(1, &wal_entry, "committed-σ-in-wal.txt", EntryKind::File)
+            .unwrap();
+        tx.execute("UPDATE roots SET entry_count=entry_count+1", [])
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), before);
         let mut reader = Index::open_read_only(&source).unwrap();
         let cancel = Arc::new(AtomicBool::new(true));
         assert!(matches!(
@@ -289,6 +393,8 @@ mod tests {
         let compact = Index::open_read_only(&output).unwrap();
         assert_eq!(database_version(&compact.db).unwrap(), (APPLICATION_ID, 2));
         assert_eq!(compact.stats().unwrap(), reader.stats().unwrap());
+        assert!(compact.contains_path(&wal_entry).unwrap());
+        assert_eq!(compact.search("committed-σ", 1).unwrap()[0].path, wal_entry);
         assert_eq!(
             compact.search("projected amounts 0023", 50).unwrap(),
             reader.search("projected amounts 0023", 50).unwrap()

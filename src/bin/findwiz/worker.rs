@@ -17,7 +17,7 @@ pub(super) enum Event {
     Started(Result<(PathBuf, Settings), String>),
     SuggestedFolders(Vec<PathBuf>),
     Drives(Vec<DriveRoot>),
-    Overview(u64, Result<Overview, String>),
+    Overview(u64, Result<Box<Overview>, String>),
     SettingsChanged(u64, Settings),
     Search(u64, Result<SearchResult, String>),
     StorageChecked(Result<Settings, String>),
@@ -144,7 +144,8 @@ impl Workers {
                                     .map_err(|error| error.to_string())
                                     .and_then(|path| {
                                         overview(&mut index, &directory, &path, external_watcher)
-                                    }),
+                                    })
+                                    .map(Box::new),
                             ),
                             Err(error) => {
                                 Event::Overview(reader_generation, Err(error.to_string()))

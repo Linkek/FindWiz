@@ -316,7 +316,7 @@ impl FindWiz {
                 Event::Overview(reader, result) if self.workers.is_current_reader(reader) => {
                     self.overview_pending = false;
                     match result {
-                        Ok(overview) => self.update_overview(overview),
+                        Ok(overview) => self.update_overview(*overview),
                         Err(error) => {
                             self.index_error = Some(format!("Could not read the index. {error}"))
                         }
@@ -755,6 +755,8 @@ impl FindWiz {
     fn detach_for_storage_save(&mut self, settings: Settings) {
         self.storage_detached = true;
         self.pending_storage_save = Some(settings);
+        self.progress = None;
+        self.checking = None;
         self.watch_due = None;
         if let Some(watcher) = &self.watcher {
             watcher.store(true, Ordering::Relaxed);

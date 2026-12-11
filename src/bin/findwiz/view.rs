@@ -407,7 +407,7 @@ impl FindWiz {
         ui.horizontal_wrapped(|ui| {
             if self.settings_pending {
                 ui.spinner();
-                ui.label("Saving settings…");
+                ui.label(self.settings_status());
             } else if self.checking.is_some() {
                 ui.spinner();
                 ui.label("Checking source…");
@@ -625,7 +625,7 @@ impl FindWiz {
         if self.settings_pending {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Saving settings…");
+                ui.label(self.settings_status());
             });
         } else if let Some(error) = &self.error {
             ui.colored_label(AMBER, error);
@@ -666,6 +666,33 @@ impl FindWiz {
                 self.drives = None;
                 self.workers.discover_drives();
             }
+        }
+    }
+
+    fn settings_status(&self) -> &'static str {
+        let selected = self
+            .preferences
+            .as_ref()
+            .map_or(&self.onboarding_index_directory, |preferences| {
+                &preferences.index_directory
+            });
+        if self.storage_detached {
+            if self.pending_storage_save.is_some() {
+                "Preparing to move the index…"
+            } else if !self.settings.roots.is_empty()
+                || self
+                    .overview
+                    .as_ref()
+                    .is_some_and(|overview| overview.disk_bytes.is_some())
+            {
+                "Moving and compacting the index…"
+            } else {
+                "Preparing index storage…"
+            }
+        } else if *selected != self.settings.index_directory {
+            "Checking index folder…"
+        } else {
+            "Saving settings…"
         }
     }
 

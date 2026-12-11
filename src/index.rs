@@ -232,12 +232,12 @@ impl Index {
                 tx.execute_batch(storage::PATH_LOOKUP_SCHEMA)?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
             } else if (application_id, version) == (APPLICATION_ID, 1) {
-                tx.execute_batch("DROP INDEX entries_by_path;")?;
-                tx.execute_batch(storage::PATH_LOOKUP_SCHEMA)?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                storage::upgrade_v1(tx, &database)?;
+            } else {
+                tx.commit()?;
             }
-            tx.commit()?;
         }
         if database_version(&db)? != (APPLICATION_ID, SCHEMA_VERSION) {
             return Err(IndexError::UnsupportedDatabase);

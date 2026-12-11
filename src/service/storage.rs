@@ -409,3 +409,137 @@ impl Drop for Rollback {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::{configured_db_path, save_settings, settings_path};
+
+    fn indexed_fixture() -> (tempfile::TempDir, PathBuf, Settings) {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let root = fixture.path().join("sources");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("retained-proof.txt"), b"fixture").unwrap();
+        let settings = Settings {
+            roots: vec![root],
+            ..Settings::default()
+        };
+        save_settings(&state, &settings).unwrap();
+        let mut index = Index::open(&db_path_for(&state, &settings)).unwrap();
+        index
+            .rebuild(&settings.roots, &AtomicBool::new(false))
+            .unwrap();
+        (fixture, state, settings)
+    }
+
+    #[test]
+    fn move_retires_idle_wal_and_copies_searchable_snapshot() {
+        let (fixture, state, settings) = indexed_fixture();
+        let source = db_path_for(&state, &settings);
+        {
+            let reader = Index::open_read_only(&source).unwrap();
+            assert_eq!(reader.search("retained-proof", 10).unwrap().len(), 1);
+        }
+        let next = Settings {
+            index_directory: Some(fixture.path().to_owned()),
+            ..settings
+        };
+        validate_storage_destination(&state, &next).unwrap();
+        assert!(!db_path_for(&state, &next).exists());
+        save_settings(&state, &next).unwrap();
+        assert!(!source.exists());
+        assert!(!has_sidecars(&source).unwrap());
+        assert!(retained_copy(&state).unwrap().is_none());
+        let reader = Index::open_read_only(&configured_db_path(&state).unwrap()).unwrap();
+        assert_eq!(reader.search("retained-proof", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_settings_publication_retains_source_and_rolls_back_destination() {
+        let (fixture, state, settings) = indexed_fixture();
+        let source = db_path_for(&state, &settings);
+        let next = Settings {
+            index_directory: Some(fixture.path().to_owned()),
+            ..settings.clone()
+        };
+        fs::remove_file(settings_path(&state)).unwrap();
+        fs::create_dir(settings_path(&state)).unwrap();
+        assert!(relocate(&state, &settings, &next).is_err());
+        assert!(source.is_file());
+        assert!(!db_path_for(&state, &next).exists());
+        assert_eq!(
+            Index::open_read_only(&source)
+                .unwrap()
+                .search("retained-proof", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_reader_with_an_active_snapshot_keeps_the_old_copy() {
+        let (fixture, state, settings) = indexed_fixture();
+        let source = configured_db_path(&state).unwrap();
+        let reader =
+            Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let roots: i64 = reader
+            .query_row("SELECT count(*) FROM roots", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(roots, 1);
+        let next = Settings {
+            index_directory: Some(fixture.path().to_owned()),
+            ..settings
+        };
+        save_settings(&state, &next).unwrap();
+        assert_eq!(retained_copy(&state).unwrap(), Some(source.clone()));
+        assert!(source.exists());
+        let destination = configured_db_path(&state).unwrap();
+        assert_ne!(destination, source);
+        assert_eq!(
+            Index::open_read_only(&destination)
+                .unwrap()
+                .search("retained-proof", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn custom_storage_is_claimed_before_indexing_and_never_recreated_when_missing() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let contenders_state = fixture.path().join("other-state");
+        let next = Settings {
+            index_directory: Some(fixture.path().to_owned()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            configured_db_path(&state).unwrap(),
+            db_path_for(&state, &Settings::default())
+        );
+        save_settings(&state, &next).unwrap();
+        assert_eq!(
+            save_settings(&contenders_state, &next).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists,
+        );
+        let database = configured_db_path(&state).unwrap();
+        assert_eq!(
+            Index::open_read_only(&database)
+                .unwrap()
+                .stats()
+                .unwrap()
+                .entries,
+            0
+        );
+        fs::remove_file(database).unwrap();
+        assert_eq!(
+            configured_db_path(&state).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(load_settings(&state).unwrap(), next);
+    }
+}
