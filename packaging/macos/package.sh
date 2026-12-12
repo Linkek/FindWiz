@@ -14,7 +14,7 @@ trap 'rm -rf -- "$stage"' EXIT
 app="$stage/FindWiz.app"
 contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
-install -m 755 "$binaries/findwiz" "$binaries/findwiz-cli" "$contents/MacOS/"
+install -m 755 "$binaries/findwiz" "$binaries/findwiz-cli" "$binaries/fwz" "$contents/MacOS/"
 install -m 644 "$repo/assets/findwiz.icns" "$contents/Resources/FindWiz.icns"
 install -m 644 "$repo/LICENSE" "$notices/THIRD-PARTY-NOTICES.txt" "$notices/COPYRIGHT-library.html" "$contents/Resources/"
 
@@ -40,6 +40,7 @@ PY
 
 plutil -lint "$contents/Info.plist"
 codesign --force --sign - --timestamp=none "$contents/MacOS/findwiz-cli"
+codesign --force --sign - --timestamp=none "$contents/MacOS/fwz"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --deep --strict "$app"
 tar -czf "$output/findwiz-macos-$platform.tar.gz" -C "$stage" FindWiz.app

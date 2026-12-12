@@ -46,7 +46,9 @@ try {
         (Test-Path -LiteralPath (Join-Path $installDir 'findwiz-cli.exe') -PathType Leaf)) {
         $env:Path += ";$installDir"
     }
-    Write-Output 'FindWiz is available in the Start menu. Open a terminal and run findwiz-cli --help.'
+    # Releases before the fwz shortcut ship only findwiz-cli.exe.
+    $command = if (Test-Path -LiteralPath (Join-Path $installDir 'fwz.exe') -PathType Leaf) { 'fwz' } else { 'findwiz-cli' }
+    Write-Output "FindWiz is available in the Start menu. Open a terminal and run $command --help."
 } finally {
     $scratch.Delete($true)
 }

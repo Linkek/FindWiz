@@ -19,6 +19,7 @@ if ($LASTEXITCODE -ne 0) { throw "Inno Setup exited with status $LASTEXITCODE." 
 $portableFiles = @(
     (Join-Path $binaries 'findwiz.exe')
     (Join-Path $binaries 'findwiz-cli.exe')
+    (Join-Path $binaries 'fwz.exe')
     $license
     (Join-Path $notices 'THIRD-PARTY-NOTICES.txt')
     (Join-Path $notices 'COPYRIGHT-library.html')

@@ -4,6 +4,7 @@ set -euo pipefail
 product=findwiz
 app_name=FindWiz
 cli=findwiz-cli
+shortcut=fwz
 
 if [[ $# != 1 ]]; then
     printf 'Usage: %s <directory containing macOS DMGs>\n' "$0" >&2
@@ -52,7 +53,7 @@ cmp "$intel_contents/Resources/$app_name.icns" "$apple_contents/Resources/$app_n
 
 app="$payload/$bundle"
 ditto "$apple/$bundle" "$app"
-for binary in "$product" "$cli"; do
+for binary in "$product" "$cli" "$shortcut"; do
     [[ "$(lipo -archs "$intel_contents/MacOS/$binary")" == x86_64 ]]
     [[ "$(lipo -archs "$apple_contents/MacOS/$binary")" == arm64 ]]
     lipo -create "$intel_contents/MacOS/$binary" "$apple_contents/MacOS/$binary" \
@@ -95,6 +96,7 @@ HTML
 fi
 
 codesign --force --sign - --timestamp=none "$app/Contents/MacOS/$cli"
+codesign --force --sign - --timestamp=none "$app/Contents/MacOS/$shortcut"
 codesign --force --sign - --timestamp=none "$app"
 ln -s /Applications "$payload/Applications"
 
@@ -107,7 +109,7 @@ mounted_app="$verified/$bundle"
 [[ "$(readlink "$verified/Applications")" == /Applications ]]
 cmp "$app/Contents/Info.plist" "$mounted_app/Contents/Info.plist"
 diff -qr "$resources" "$mounted_app/Contents/Resources"
-for binary in "$product" "$cli"; do
+for binary in "$product" "$cli" "$shortcut"; do
     lipo "$mounted_app/Contents/MacOS/$binary" -verify_arch x86_64 arm64
 done
 cli_path="$mounted_app/Contents/MacOS/$cli"
@@ -115,6 +117,8 @@ codesign --verify --all-architectures --deep --strict "$mounted_app"
 codesign --verify --all-architectures --strict "$cli_path"
 [[ "$("$cli_path" --version)" == "$cli $version" ]]
 python3 "$repo/packaging/test-cli.py" "$cli_path" "$version"
+codesign --verify --all-architectures --strict "$mounted_app/Contents/MacOS/$shortcut"
+python3 "$repo/packaging/test-cli.py" "$mounted_app/Contents/MacOS/$shortcut" "$version"
 if [[ "$(uname -m)" == arm64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
     [[ "$(arch -x86_64 "$cli_path" --version)" == "$cli $version" ]]
 fi

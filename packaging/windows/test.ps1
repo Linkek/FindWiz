@@ -17,8 +17,10 @@ $scratch = [IO.Directory]::CreateTempSubdirectory('findwiz-package-')
 $installed = $false
 
 function Assert-PackagedCli([string] $Directory) {
-    & python $smoke (Join-Path $Directory 'findwiz-cli.exe') $Version
-    if ($LASTEXITCODE -ne 0) { throw 'Packaged CLI smoke test failed.' }
+    foreach ($command in 'findwiz-cli.exe', 'fwz.exe') {
+        & python $smoke (Join-Path $Directory $command) $Version
+        if ($LASTEXITCODE -ne 0) { throw "Packaged $command smoke test failed." }
+    }
 
     $stream = [IO.File]::OpenRead((Join-Path $Directory 'findwiz.exe'))
     $reader = [IO.BinaryReader]::new($stream)
