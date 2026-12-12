@@ -40,6 +40,7 @@ WizardStyle=modern
 [Files]
 Source: "{#BinaryDir}\findwiz.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinaryDir}\findwiz-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinaryDir}\fwz.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#NoticesDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#NoticesDir}\COPYRIGHT-library.html"; DestDir: "{app}"; Flags: ignoreversion

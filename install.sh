@@ -76,6 +76,8 @@ case "$asset" in
         desktop=io.github.linkek.findwiz
         tar -xzf "$scratch/$asset" -C "$scratch"
         install -m 755 "$scratch/findwiz" "$scratch/findwiz-cli" "$bin/"
+        # Releases before the fwz shortcut ship only findwiz-cli.
+        if [ -f "$scratch/fwz" ] && [ ! -L "$scratch/fwz" ]; then install -m 755 "$scratch/fwz" "$bin/"; fi
         install -d "$data/applications" "$data/icons/hicolor/scalable/apps" "$data/doc/findwiz"
         install -m 644 "$scratch/share/icons/hicolor/scalable/apps/$desktop.svg" "$data/icons/hicolor/scalable/apps/"
         install -m 644 "$scratch/LICENSE" "$scratch/THIRD-PARTY-NOTICES.txt" "$scratch/COPYRIGHT-library.html" "$data/doc/findwiz/"
@@ -108,13 +110,24 @@ case "$asset" in
         if [ -e "$cli" ] || [ -L "$cli" ]; then
             [ "$(readlink "$cli" || true)" = "$cli_target" ] || fail "An unrelated command already exists at $cli."
         fi
+        shortcut=$bin/fwz
+        shortcut_target=$app/Contents/MacOS/fwz
+        if [ -e "$shortcut" ] || [ -L "$shortcut" ]; then
+            [ "$(readlink "$shortcut" || true)" = "$shortcut_target" ] || fail "An unrelated command already exists at $shortcut."
+        fi
         install_work=$(mktemp -d "$applications/.findwiz.XXXXXXXX")
         ditto "$mounted/FindWiz.app" "$install_work/FindWiz.app"
         codesign --verify --deep --strict "$install_work/FindWiz.app"
         if [ -e "$app" ]; then mv -- "$app" "$install_work/previous.app"; fi
         mv -- "$install_work/FindWiz.app" "$app" || fail "Could not move FindWiz into $applications."
         if [ ! -L "$cli" ]; then ln -s "$cli_target" "$cli"; fi
+        # Releases before the fwz shortcut ship only findwiz-cli.
+        if [ -x "$shortcut_target" ] && [ ! -L "$shortcut" ]; then ln -s "$shortcut_target" "$shortcut"; fi
         printf 'FindWiz is available at %s.\n' "$app"
         ;;
 esac
-printf '%s\n' 'Run "$HOME/.local/bin/findwiz-cli" --help, or add "$HOME/.local/bin" to PATH.'
+if [ -e "$bin/fwz" ]; then
+    printf '%s\n' 'Run "$HOME/.local/bin/fwz" --help (or findwiz-cli), or add "$HOME/.local/bin" to PATH.'
+else
+    printf '%s\n' 'Run "$HOME/.local/bin/findwiz-cli" --help, or add "$HOME/.local/bin" to PATH.'
+fi

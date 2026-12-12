@@ -12,6 +12,7 @@ use findwiz::service::{self, ServiceError};
 const HELP: &str = "FindWiz searches a local filename index.
 
 Usage: findwiz-cli [--json] [--state-dir DIR] COMMAND
+       fwz [--json] [--state-dir DIR] COMMAND
 
   index DIR [DIR ...]        Choose roots and build the index
   rebuild                    Refresh the index for the saved roots

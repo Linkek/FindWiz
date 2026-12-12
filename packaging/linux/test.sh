@@ -11,6 +11,7 @@ mkdir "$stage/archive" "$stage/home"
 mkdir -m 700 "$stage/runtime"
 tar -xzf "$output/findwiz-linux-x64.tar.gz" -C "$stage/archive"
 python3 "$repo/packaging/test-cli.py" "$stage/archive/findwiz-cli" "$version"
+python3 "$repo/packaging/test-cli.py" "$stage/archive/fwz" "$version"
 
 deb="$output/findwiz-linux-x64.deb"
 [[ "$(dpkg-deb -f "$deb" Architecture)" == amd64 ]]
@@ -18,6 +19,7 @@ deb="$output/findwiz-linux-x64.deb"
 sudo apt-get install -y "$deb"
 desktop-file-validate /usr/share/applications/io.github.linkek.findwiz.desktop
 python3 "$repo/packaging/test-cli.py" /usr/bin/findwiz-cli "$version"
+python3 "$repo/packaging/test-cli.py" /usr/bin/fwz "$version"
 [[ "$(/usr/bin/findwiz-provider --version)" == "findwiz-provider $version" ]]
 
 mkdir "$stage/gnome-fixture"

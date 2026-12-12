@@ -18,6 +18,7 @@ mkdir "$stage/archive"
 tar -xzf "$output/findwiz-macos-$platform.tar.gz" -C "$stage/archive"
 codesign --verify --deep --strict "$stage/archive/FindWiz.app"
 python3 "$repo/packaging/test-cli.py" "$stage/archive/FindWiz.app/Contents/MacOS/findwiz-cli" "$version"
+python3 "$repo/packaging/test-cli.py" "$stage/archive/FindWiz.app/Contents/MacOS/fwz" "$version"
 
 mkdir "$stage/mount"
 hdiutil attach -nobrowse -readonly -mountpoint "$stage/mount" "$output/findwiz-macos-$platform.dmg"
@@ -26,6 +27,7 @@ app="$stage/mount/FindWiz.app"
 [[ "$(lipo -archs "$app/Contents/MacOS/findwiz")" == "$(uname -m)" ]]
 codesign --verify --deep --strict "$app"
 python3 "$repo/packaging/test-cli.py" "$app/Contents/MacOS/findwiz-cli" "$version"
+python3 "$repo/packaging/test-cli.py" "$app/Contents/MacOS/fwz" "$version"
 
 mkdir "$stage/home"
 startup() {

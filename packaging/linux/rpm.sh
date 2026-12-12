@@ -48,6 +48,7 @@ cp -a "\$RPM_PAYLOAD/usr" "%{buildroot}/"
 %{_bindir}/findwiz
 %{_bindir}/findwiz-cli
 %{_bindir}/findwiz-provider
+%{_bindir}/fwz
 %{_datadir}/applications/io.github.linkek.findwiz.desktop
 %{_datadir}/icons/hicolor/scalable/apps/io.github.linkek.findwiz.svg
 %{_datadir}/dbus-1/services/io.github.linkek.findwiz.SearchProvider.service
@@ -71,6 +72,7 @@ diff -qr "$stage/payload/usr" "$stage/check/usr"
 [[ -x "$stage/check/usr/bin/findwiz" ]]
 desktop-file-validate "$stage/check/usr/share/applications/io.github.linkek.findwiz.desktop"
 python3 "$repo/packaging/test-cli.py" "$stage/check/usr/bin/findwiz-cli" "$version"
+python3 "$repo/packaging/test-cli.py" "$stage/check/usr/bin/fwz" "$version"
 [[ "$("$stage/check/usr/bin/findwiz-provider" --version)" == "findwiz-provider $version" ]]
 
 install -m 644 "$package" "$output/findwiz-linux-x64.rpm"

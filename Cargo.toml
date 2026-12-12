@@ -18,6 +18,16 @@ name = "findwiz"
 path = "src/bin/findwiz.rs"
 required-features = ["desktop"]
 
+# The command line ships under its full name and the Wiz family's
+# three-letter shortcut. Both executables are built from the same source.
+[[bin]]
+name = "findwiz-cli"
+path = "src/bin/findwiz-cli.rs"
+
+[[bin]]
+name = "fwz"
+path = "src/bin/fwz.rs"
+
 [dependencies]
 wiz-ui = { git = "https://github.com/Linkek/SpaceWiz.git", rev = "918ffb7f737a3e788b18ce93d40c816317c01794", optional = true }
 rusqlite = { version = "0.44", features = ["backup", "bundled", "functions", "hooks"] }
