@@ -10,6 +10,8 @@ Windows x64 · macOS Intel and Apple Silicon · Linux x64.
 
 Open the file with [ExeWiz](https://github.com/BatchRouter/ExeWiz). StartWiz opens with SearchWiz selected and downloads it after you confirm. You can also use a native download below. [Installer SHA-256 checksums](https://github.com/BatchRouter/StartWiz/releases/latest/download/SHA256SUMS)
 
+[Download offline app (.ewz)](https://github.com/BatchRouter/StartWiz/releases/download/v0.3.0/SearchWiz.ewz). Run the downloaded app with [ExeWiz 0.5.0](https://batchrouter.github.io/ExeWiz/#download). [Offline app SHA-256](https://github.com/BatchRouter/StartWiz/releases/download/v0.3.0/SHA256SUMS)
+
 ---
 
 Choose the command for your platform. It downloads the latest release, checks the package against the release’s SHA-256 manifest, and installs SearchWiz for your account.
