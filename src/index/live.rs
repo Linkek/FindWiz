@@ -1,6 +1,8 @@
+use super::engine::Edit;
+use super::sync::Sync;
 use super::{
-    ConfiguredRoots, EntryKind, EntryWriter, Index, IndexError, RebuildReport, ScanSample,
-    check_cancel, normalized_roots, path_bytes, rebuild_snapshot, reset_entries, scan_root,
+    ConfiguredRoots, EntryKind, Index, IndexError, RebuildReport, ScanSample, check_cancel,
+    normalized_roots, path_bytes, rebuild_snapshot, scan_root,
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -47,22 +49,28 @@ impl Index {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tree = self.tree.get_mut();
+        tree.refresh(&tx)?;
+        let mut edit = Edit::new(tree);
         let has_complete_snapshot = !incomplete(&tx)?
             && tx.query_row("SELECT EXISTS(SELECT 1 FROM roots)", [], |row| row.get(0))?;
         if has_complete_snapshot || roots.is_empty() {
             let mut last_update = None;
             let mut directories = 0;
-            let report = rebuild_snapshot(&tx, &roots, &configured, cancel, &mut |sample| {
-                directories = sample.directories;
-                if last_update.is_none_or(|last: Instant| last.elapsed() >= UPDATE_INTERVAL) {
-                    last_update = Some(Instant::now());
-                    progress_at(&mut progress, &sample, false);
-                }
-                Ok(())
-            })?;
+            let report =
+                rebuild_snapshot(&tx, &mut edit, &roots, &configured, cancel, &mut |sample| {
+                    directories = sample.directories;
+                    if last_update.is_none_or(|last: Instant| last.elapsed() >= UPDATE_INTERVAL) {
+                        last_update = Some(Instant::now());
+                        progress_at(&mut progress, &sample, false);
+                    }
+                    Ok(())
+                })?;
             complete_scan(&tx)?;
             check_cancel(cancel)?;
+            edit.flush(&tx)?;
             tx.commit()?;
+            edit.install(&self.db)?;
             self.reclaim_wal();
             finish_progress(&mut progress, &report, directories);
             return Ok(report);
@@ -75,14 +83,17 @@ impl Index {
             [],
             |row| row.get::<_, i64>(0),
         )?;
-        reset_entries(&tx)?;
+        edit.clear(&tx)?;
         let mut ids = Vec::with_capacity(roots.len());
         for root in &roots {
             tx.execute("INSERT INTO roots(path) VALUES(?1)", [path_bytes(root)])?;
-            ids.push(tx.last_insert_rowid());
+            let id = tx.last_insert_rowid();
+            ids.push((id, edit.insert_root(id)));
         }
         check_cancel(cancel)?;
+        edit.flush(&tx)?;
         tx.commit()?;
+        edit.install(&self.db)?;
         self.scan_live(
             roots.iter().zip(ids),
             &configured,
@@ -94,7 +105,7 @@ impl Index {
 
     fn scan_live<'a>(
         &mut self,
-        roots: impl ExactSizeIterator<Item = (&'a PathBuf, i64)>,
+        roots: impl ExactSizeIterator<Item = (&'a PathBuf, (i64, u32))>,
         configured: &ConfiguredRoots,
         cancel: &AtomicBool,
         generation: i64,
@@ -108,7 +119,8 @@ impl Index {
         let mut batch = Vec::with_capacity(MAX_BATCH);
         let mut committed = 0;
         let mut last_update = None;
-        for (root, id) in roots {
+        for (root, (id, node)) in roots {
+            let mut sync = Sync::new(root, node, true);
             scan_root(
                 root,
                 configured,
@@ -116,8 +128,8 @@ impl Index {
                 &mut report,
                 &mut directories,
                 &mut |sample| {
-                    if let Some((key, kind)) = sample.entry {
-                        batch.push((sample.path.to_owned(), key.to_owned(), kind));
+                    if let Some(kind) = sample.entry {
+                        batch.push((sample.path.to_owned(), kind));
                     }
                     let elapsed =
                         last_update.is_none_or(|last: Instant| last.elapsed() >= UPDATE_INTERVAL);
@@ -128,7 +140,7 @@ impl Index {
                     };
                     let visible = !batch.is_empty() && (batch.len() >= capacity || elapsed);
                     if visible {
-                        self.commit_batch(generation, id, &batch, cancel)?;
+                        self.commit_batch(generation, id, &mut sync, &batch, cancel)?;
                         committed += batch.len();
                         batch.clear();
                     }
@@ -140,7 +152,7 @@ impl Index {
                 },
             )?;
             if !batch.is_empty() {
-                self.commit_batch(generation, id, &batch, cancel)?;
+                self.commit_batch(generation, id, &mut sync, &batch, cancel)?;
                 committed += batch.len();
                 batch.clear();
                 last_update = Some(Instant::now());
@@ -169,7 +181,8 @@ impl Index {
         &mut self,
         generation: i64,
         root: i64,
-        entries: &[(PathBuf, String, EntryKind)],
+        sync: &mut Sync,
+        entries: &[(PathBuf, EntryKind)],
         cancel: &AtomicBool,
     ) -> Result<(), IndexError> {
         check_cancel(cancel)?;
@@ -177,19 +190,21 @@ impl Index {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         verify_generation(&tx, generation)?;
-        {
-            let mut writer = EntryWriter::new(&tx)?;
-            for (path, key, kind) in entries {
-                check_cancel(cancel)?;
-                writer.insert(root, path, key, *kind)?;
-            }
+        let tree = self.tree.get_mut();
+        tree.refresh(&tx)?;
+        let mut edit = Edit::new(tree);
+        for (path, kind) in entries {
+            check_cancel(cancel)?;
+            sync.entry(&mut edit, path, *kind);
         }
         tx.execute(
             "UPDATE roots SET entry_count=entry_count+?1 WHERE id=?2",
             params![entries.len() as i64, root],
         )?;
         check_cancel(cancel)?;
+        edit.flush(&tx)?;
         tx.commit()?;
+        edit.install(&self.db)?;
         Ok(())
     }
 }

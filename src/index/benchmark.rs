@@ -1,10 +1,16 @@
 //! Reusable benchmark of the production index and a static packed-file design.
-//! This module also works unchanged when placed in the v2 source tree.
+//!
+//! The same fixture runs against the compact tree and, for comparison,
+//! against the row-based indexes of FindWiz 0.2 and SearchWiz 0.3. Copy this
+//! file and its folder into an older source tree and build with
+//! `RUSTFLAGS="--cfg searchwiz_row_index"` to select the row writer there.
 
 mod packed;
+#[cfg_attr(searchwiz_row_index, path = "benchmark/write_rows.rs")]
+mod write;
 
-use super::{EntryKind, EntryWriter, FileChanges, Index, SearchHit, path_bytes, search_key};
-use rusqlite::params;
+use super::{EntryKind, FileChanges, Index, SearchHit, path_bytes, search_key};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -37,6 +43,30 @@ impl Item {
     }
 }
 
+/// Every folder on the way to an entry is an entry too, as in a real scan.
+fn add_folders(
+    items: &mut Vec<Item>,
+    folders: &mut HashSet<PathBuf>,
+    roots: &[PathBuf],
+    root: usize,
+    parent: &Path,
+) {
+    if parent == roots[root] || folders.contains(parent) {
+        return;
+    }
+    let Some(grandparent) = parent.parent() else {
+        return;
+    };
+    add_folders(items, folders, roots, root, grandparent);
+    folders.insert(parent.to_path_buf());
+    items.push(Item::new(
+        root,
+        grandparent.to_path_buf(),
+        parent.file_name().unwrap().to_string_lossy().into_owned(),
+        EntryKind::Directory,
+    ));
+}
+
 fn fixture(roots: &[PathBuf], count: usize) -> Vec<Item> {
     let teams = [
         "Operations",
@@ -58,7 +88,8 @@ fn fixture(roots: &[PathBuf], count: usize) -> Vec<Item> {
         "データ",
     ];
     let extensions = ["pdf", "toml", "txt", "JPG", "gz", "csv", "json", "webp"];
-    let mut items = Vec::with_capacity(count + 1);
+    let mut items = Vec::with_capacity(count + count / 8);
+    let mut folders = HashSet::new();
     for i in 0..count {
         let group = i / 96;
         let root = group % roots.len();
@@ -91,6 +122,10 @@ fn fixture(roots: &[PathBuf], count: usize) -> Vec<Item> {
             if i % 11 == 0 { "current" } else { "archive" },
             extensions[(i * 31 + group) % extensions.len()]
         );
+        add_folders(&mut items, &mut folders, roots, root, &parent);
+        if kind == EntryKind::Directory {
+            folders.insert(parent.join(&name));
+        }
         items.push(Item::new(root, parent, name, kind));
     }
     items.push(Item::new(
@@ -102,14 +137,14 @@ fn fixture(roots: &[PathBuf], count: usize) -> Vec<Item> {
     items
 }
 
-fn expected(items: &[Item], needle: &str, limit: usize) -> Vec<SearchHit> {
+fn expected(items: &[Item], needle: &str, limit: usize, short_by_name: bool) -> Vec<SearchHit> {
     let needle = search_key(needle);
     let mut matches: Vec<_> = items
         .iter()
         .enumerate()
         .filter(|(_, item)| item.key.contains(&needle))
         .collect();
-    let sort_all = needle.chars().count() < 3;
+    let sort_all = short_by_name && needle.chars().count() < 3;
     matches.sort_unstable_by(|(left_id, left), (right_id, right)| {
         let left_prefix = left.key.starts_with(&needle);
         let right_prefix = right.key.starts_with(&needle);
@@ -159,32 +194,7 @@ fn benchmark_index_layouts() {
     let items = fixture(&roots, count);
     let started = Instant::now();
     let mut index = Index::open(&db).unwrap();
-    let tx = index.db.transaction().unwrap();
-    for (root_id, root) in roots.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO roots(id, path, entry_count) VALUES(?1, ?2, ?3)",
-            params![
-                root_id as i64 + 1,
-                path_bytes(root),
-                items.iter().filter(|item| item.root == root_id).count() as i64
-            ],
-        )
-        .unwrap();
-    }
-    {
-        let mut writer = EntryWriter::new(&tx).unwrap();
-        for item in &items {
-            writer
-                .insert(
-                    item.root as i64 + 1,
-                    &item.parent.join(&item.name),
-                    &item.key,
-                    item.kind,
-                )
-                .unwrap();
-        }
-    }
-    tx.commit().unwrap();
+    write::write(&mut index, &roots, &items);
     drop(index);
     print_build("SQLite", items.len(), &db, started.elapsed());
 
@@ -206,6 +216,16 @@ fn benchmark_index_layouts() {
         drop(opened);
     }
     report("SQLite reopen", &mut sqlite_open);
+    // An index that loads names into memory pays for it on the first search.
+    let mut first_search = Vec::new();
+    for _ in 0..15 {
+        let started = Instant::now();
+        let opened = Index::open_read_only(&db).unwrap();
+        assert_eq!(opened.search("spidermoon-α", 80).unwrap().len(), 1);
+        first_search.push(started.elapsed());
+        drop(opened);
+    }
+    report("SQLite reopen and first search", &mut first_search);
     let index = Index::open_read_only(&db).unwrap();
     for (query, limit) in [
         ("spidermoon-α", 80),
@@ -216,7 +236,8 @@ fn benchmark_index_layouts() {
         ("¤", 80),
         ("é", 80),
     ] {
-        let expected = expected(&items, query, limit);
+        let expected_packed = expected(&items, query, limit, true);
+        let expected = expected(&items, query, limit, write::SHORT_QUERIES_BY_NAME);
         let mut sqlite = Vec::new();
         let mut other = Vec::new();
         for _ in 0..15 {
@@ -227,7 +248,7 @@ fn benchmark_index_layouts() {
             let started = Instant::now();
             let hits = loaded.search(query, limit);
             other.push(started.elapsed());
-            assert_eq!(hits, expected, "Packed {query:?}");
+            assert_eq!(hits, expected_packed, "Packed {query:?}");
         }
         report(
             &format!("SQLite {query:?} ({})", expected.len()),

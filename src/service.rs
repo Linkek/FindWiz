@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::index::boundary::Mounts;
 use crate::index::{
-    FileChanges, Index, IndexError, IndexProgress, RebuildReport, normalize_root, readable_root,
+    FileChanges, Index, IndexError, IndexProgress, MemoryPin, RebuildReport, normalize_root,
+    readable_root,
 };
 use crate::native_paths;
 
@@ -210,7 +211,25 @@ pub fn configured_db_path(dir: &Path) -> io::Result<PathBuf> {
     storage::existing_database_path(dir, &load_stored_settings(dir)?)
 }
 
-fn open_configured_index(dir: &Path, expected: Option<&Settings>) -> Result<Index, ServiceError> {
+thread_local! {
+    // Opening an index loads its tree into memory. A background thread pins
+    // that memory between change batches; each batch still opens and closes
+    // its own connection, so moving or compacting the file is never blocked.
+    static PINNED: std::cell::RefCell<Option<MemoryPin>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Release the pinned index memory of this thread, for example after the
+/// settings change.
+fn release_writer() {
+    PINNED.with_borrow_mut(|pinned| *pinned = None);
+}
+
+fn with_configured_index<T>(
+    dir: &Path,
+    expected: Option<&Settings>,
+    pin: bool,
+    work: impl FnOnce(&mut Index) -> Result<T, ServiceError>,
+) -> Result<T, ServiceError> {
     let stored = load_stored_settings(dir)?;
     if expected.is_some_and(|expected| *expected != stored.settings) {
         return Err(settings_changed().into());
@@ -222,7 +241,28 @@ fn open_configured_index(dir: &Path, expected: Option<&Settings>) -> Result<Inde
     if stored.settings.index_directory.is_some() {
         index.exclude_directory(managed)?;
     }
-    Ok(index)
+    if pin {
+        PINNED.with_borrow_mut(|pinned| *pinned = index.pin_memory());
+    }
+    work(&mut index)
+}
+
+/// Open the configured index for searching. An index in an older format is
+/// converted first when no other process is writing it; otherwise the
+/// running writer converts it and search reports that it is converting.
+pub fn open_search_index(dir: &Path) -> Result<Option<Index>, ServiceError> {
+    let path = configured_db_path(dir)?;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let index = Index::open_read_only(&path)?;
+    if index.needs_upgrade()?
+        && let Ok(_writer) = lock_writer(dir)
+    {
+        drop(Index::open(&path)?);
+        return Ok(Some(Index::open_read_only(&path)?));
+    }
+    Ok(Some(index))
 }
 
 pub fn load_settings(dir: &Path) -> io::Result<Settings> {
@@ -385,8 +425,9 @@ pub fn refresh_once_with_progress(
     progress: impl FnMut(IndexProgress),
 ) -> Result<RebuildReport, ServiceError> {
     let _lock = lock_writer(dir)?;
-    let mut index = open_configured_index(dir, None)?;
-    Ok(index.rebuild_live(roots, cancel, progress)?)
+    with_configured_index(dir, None, false, |index| {
+        Ok(index.rebuild_live(roots, cancel, progress)?)
+    })
 }
 
 /// Nudge the current watcher, including one running in another process.
@@ -613,17 +654,18 @@ pub fn run_login_background(dir: &Path, cancel: &AtomicBool) -> Result<(), Servi
 
 fn apply_changes(dir: &Path, changes: Pending, cancel: &AtomicBool) -> Result<bool, ServiceError> {
     let _lock = lock_writer(dir)?;
-    let mut index = open_configured_index(dir, None)?;
-    let paths: Vec<_> = changes.paths.into_iter().collect();
-    match index.apply_file_changes(&paths, cancel)? {
-        FileChanges::Applied { changed } => Ok(changed != 0),
-        FileChanges::RebuildRequired => {
-            for root in changes.roots {
-                index.refresh_root(&root, cancel)?;
+    with_configured_index(dir, None, true, |index| {
+        let paths: Vec<_> = changes.paths.into_iter().collect();
+        match index.apply_file_changes(&paths, cancel)? {
+            FileChanges::Applied { changed } => Ok(changed != 0),
+            FileChanges::RebuildRequired => {
+                for root in changes.roots {
+                    index.refresh_root(&root, cancel)?;
+                }
+                Ok(true)
             }
-            Ok(true)
         }
-    }
+    })
 }
 
 fn refresh_available(
@@ -651,25 +693,27 @@ fn refresh_available(
             Err(error) => return Err(error.into()),
         }
     }
-    let mut index = open_configured_index(dir, Some(settings))?;
-    let mut report = loop {
-        on_event(BackgroundEvent::Unavailable(unavailable.clone()));
-        let paths: Vec<_> = available.iter().map(|(_, path)| path.clone()).collect();
-        let result = index.rebuild_live(&paths, cancel, |progress| {
-            on_event(BackgroundEvent::Progress(progress));
-        });
-        match result {
-            Ok(report) => break report,
-            Err(IndexError::Root { path, source }) => {
-                let Some(position) = available.iter().position(|(_, root)| root == &path) else {
-                    return Err(IndexError::Root { path, source }.into());
-                };
-                let (root, _) = available.remove(position);
-                unavailable.push((root.clone(), source.to_string()));
+    let mut report = with_configured_index(dir, Some(settings), true, |index| {
+        loop {
+            on_event(BackgroundEvent::Unavailable(unavailable.clone()));
+            let paths: Vec<_> = available.iter().map(|(_, path)| path.clone()).collect();
+            let result = index.rebuild_live(&paths, cancel, |progress| {
+                on_event(BackgroundEvent::Progress(progress));
+            });
+            match result {
+                Ok(report) => break Ok(report),
+                Err(IndexError::Root { path, source }) => {
+                    let Some(position) = available.iter().position(|(_, root)| root == &path)
+                    else {
+                        return Err(IndexError::Root { path, source }.into());
+                    };
+                    let (root, _) = available.remove(position);
+                    unavailable.push((root.clone(), source.to_string()));
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
         }
-    };
+    })?;
     for (root, error) in &unavailable {
         report.issue(root, error);
     }
@@ -686,12 +730,13 @@ fn refresh_unwatched(
     emit: &mut dyn FnMut(BackgroundEvent),
 ) -> Result<(), ServiceError> {
     let _lock = lock_writer(dir)?;
-    let mut index = open_configured_index(dir, None)?;
-    for root in roots {
-        emit(BackgroundEvent::Checking(Some(root.clone())));
-        index.refresh_root(root, cancel)?;
-    }
-    Ok(())
+    with_configured_index(dir, None, true, |index| {
+        for root in roots {
+            emit(BackgroundEvent::Checking(Some(root.clone())));
+            index.refresh_root(root, cancel)?;
+        }
+        Ok(())
+    })
 }
 
 fn network_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
@@ -755,6 +800,7 @@ fn run_background_inner(
                         next_periodic = now;
                     }
                     if configured.as_ref() != Some(&settings) {
+                        release_writer();
                         roots_changed = true;
                         network = network_roots(&settings.roots);
                         if let Some(root) = network.first() {

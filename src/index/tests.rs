@@ -343,6 +343,40 @@ fn apply_file_creates_edits_deletes_and_a_pair_of_rename_endpoints() {
 }
 
 #[test]
+fn a_reused_entry_id_is_never_found_under_its_old_folder() {
+    let (_temp, base) = fixture();
+    let root = base.join("scan");
+    let first = root.join("first");
+    let second = root.join("second");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    file(first.join("shared.txt"));
+    let mut index = Index::open(&base.join("index.sqlite")).unwrap();
+    let cancel = AtomicBool::new(false);
+    index.rebuild(std::slice::from_ref(&root), &cancel).unwrap();
+    // Free the ID in one transaction, then reuse it under another folder.
+    fs::remove_file(first.join("shared.txt")).unwrap();
+    let deleted = [first.join("shared.txt")];
+    assert_eq!(
+        index.apply_file_changes(&deleted, &cancel).unwrap(),
+        FileChanges::Applied { changed: 1 }
+    );
+    file(second.join("shared.txt"));
+    let created = [second.join("shared.txt")];
+    assert_eq!(
+        index.apply_file_changes(&created, &cancel).unwrap(),
+        FileChanges::Applied { changed: 1 }
+    );
+    assert_eq!(
+        index.apply_file_changes(&deleted, &cancel).unwrap(),
+        FileChanges::Applied { changed: 0 }
+    );
+    let hits = index.search("shared", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, second.join("shared.txt"));
+}
+
+#[test]
 fn read_only_open_does_not_create_and_deadline_is_enforced() {
     let (_temp, base) = fixture();
     let db = base.join("index.sqlite");
@@ -555,10 +589,48 @@ fn windows_state_directory_identity_omits_its_own_entry() {
     assert!(index.search("sqlite", 10).unwrap().is_empty());
 }
 
+/// Insert `count` files below `root` directly through the tree writer.
+fn bulk_files(index: &mut Index, root: &Path, names: impl Iterator<Item = String>) -> u64 {
+    let tx = index
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute(
+        "INSERT INTO roots(path, entry_count) VALUES(?1, 0)",
+        [path_bytes(root)],
+    )
+    .unwrap();
+    let id = tx.last_insert_rowid();
+    let tree = index.tree.get_mut();
+    tree.refresh(&tx).unwrap();
+    let mut edit = Edit::new(tree);
+    let node = edit.insert_root(id);
+    let mut count = 0;
+    for name in names {
+        edit.insert(node, name.as_bytes(), EntryKind::File);
+        edit.maybe_spill(&tx).unwrap();
+        count += 1;
+    }
+    tx.execute(
+        "UPDATE roots SET entry_count=?1 WHERE id=?2",
+        params![count as i64, id],
+    )
+    .unwrap();
+    edit.flush(&tx).unwrap();
+    tx.commit().unwrap();
+    edit.install(&index.db).unwrap();
+    count
+}
+
+fn median_and_max(mut samples: Vec<Duration>) -> (Duration, Duration) {
+    samples.sort_unstable();
+    (samples[samples.len() / 2], samples[samples.len() - 1])
+}
+
 #[test]
 #[ignore = "synthetic release-profile index benchmark"]
 fn benchmark_persistent_search_and_file_deltas() {
-    let temp = std::env::var_os("FINDWIZ_BENCH_DIR")
+    let temp = std::env::var_os("SEARCHWIZ_BENCH_DIR")
         .map_or_else(tempfile::tempdir, |dir| {
             tempfile::tempdir_in(PathBuf::from(dir))
         })
@@ -567,34 +639,21 @@ fn benchmark_persistent_search_and_file_deltas() {
     let db = base.join("index.sqlite");
     let root = base.join("files");
     fs::create_dir(&root).unwrap();
-    let n: usize = std::env::var("FINDWIZ_BENCH_ENTRIES")
+    let n: usize = std::env::var("SEARCHWIZ_BENCH_ENTRIES")
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(100_000);
 
     let mut index = Index::open(&db).unwrap();
     let start = Instant::now();
-    let tx = index.db.transaction().unwrap();
-    tx.execute(
-        "INSERT INTO roots(path, entry_count) VALUES(?1, ?2)",
-        params![path_bytes(&root), n as i64 + 1],
-    )
-    .unwrap();
-    let id = tx.last_insert_rowid();
-    {
-        let mut writer = EntryWriter::new(&tx).unwrap();
-        for i in 0..n {
-            let key = format!("storage-file-{i:09}-documents.txt");
-            writer
-                .insert(id, &root.join(&key), &key, EntryKind::File)
-                .unwrap();
-        }
-        let unique = "2010-spidermoon-αß.pdf";
-        writer
-            .insert(id, &root.join(unique), &search_key(unique), EntryKind::File)
-            .unwrap();
-    }
-    tx.commit().unwrap();
+    let names = (0..n)
+        .map(|i| format!("storage-file-{i:09}-documents.txt"))
+        .chain(std::iter::once("2010-spidermoon-αß.pdf".to_owned()));
+    bulk_files(&mut index, &root, names);
+    index
+        .db
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
     drop(index);
     println!(
         "{n} synthetic entries built and checkpointed in {:.2?}, index {} bytes",
@@ -603,8 +662,9 @@ fn benchmark_persistent_search_and_file_deltas() {
     );
     let reopen = Instant::now();
     let mut index = Index::open(&db).unwrap();
+    index.search("warm-up", 1).unwrap();
     println!(
-        "warm filesystem, fresh SQLite connection opened in {:.2?}",
+        "fresh connection opened and loaded in {:.2?}",
         reopen.elapsed()
     );
     for (query, expected) in [
@@ -612,18 +672,18 @@ fn benchmark_persistent_search_and_file_deltas() {
         ("storage-file-", 80),
         ("TORAGE", 80),
         ("¤", 0),
+        ("*.pdf", 1),
+        ("storage-file-*1-documents.txt", 80),
+        ("regex:file-0+1-", 1),
     ] {
         let mut samples = Vec::new();
         for _ in 0..15 {
             let now = Instant::now();
-            assert_eq!(index.search(query, 80).unwrap().len(), expected);
+            assert_eq!(index.search(query, 80).unwrap().len(), expected, "{query}");
             samples.push(now.elapsed());
         }
-        samples.sort_unstable();
-        println!(
-            "{query:?}: median {:.2?}, max {:.2?}",
-            samples[7], samples[14]
-        );
+        let (median, max) = median_and_max(samples);
+        println!("{query:?}: median {median:.2?}, max {max:.2?}");
     }
 
     let cancel = AtomicBool::new(false);
@@ -655,9 +715,164 @@ fn benchmark_persistent_search_and_file_deltas() {
             FileChanges::Applied { changed: 1 }
         );
     }
-    samples.sort_unstable();
+    let (median, max) = median_and_max(samples);
+    println!("two-path rename delta: median {median:.2?}, max {max:.2?}");
+}
+
+/// Rebuild a tree from a list of `kind<TAB>path` lines, such as an export of
+/// a real index, and report size and search speed. Nothing is read from the
+/// listed paths. Set SEARCHWIZ_BENCH_PATHS to the list.
+#[test]
+#[ignore = "requires SEARCHWIZ_BENCH_PATHS"]
+fn benchmark_exported_path_list() {
+    use std::collections::HashMap;
+    use std::io::BufRead;
+    let list = PathBuf::from(std::env::var_os("SEARCHWIZ_BENCH_PATHS").unwrap());
+    let temp = std::env::var_os("SEARCHWIZ_BENCH_DIR")
+        .map_or_else(tempfile::tempdir, |dir| {
+            tempfile::tempdir_in(PathBuf::from(dir))
+        })
+        .unwrap();
+    let db = temp.path().join("index.sqlite");
+    let mut index = Index::open(&db).unwrap();
+    let start = Instant::now();
+    let tx = index
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let tree = index.tree.get_mut();
+    tree.refresh(&tx).unwrap();
+    let mut edit = Edit::new(tree);
+    let mut folders: HashMap<PathBuf, (u32, i64)> = HashMap::new();
+    let mut counts: HashMap<i64, i64> = HashMap::new();
+    let mut entries = 0u64;
+    let reader = std::io::BufReader::new(fs::File::open(&list).unwrap());
+    for line in reader.lines() {
+        let line = line.unwrap();
+        let Some((kind, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        let kind = match kind {
+            "0" => EntryKind::File,
+            "1" => EntryKind::Directory,
+            "2" => EntryKind::Symlink,
+            _ => EntryKind::Other,
+        };
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            continue;
+        };
+        let (parent, root) = match folders.get(parent) {
+            Some(&found) => found,
+            None => {
+                tx.execute("INSERT INTO roots(path) VALUES(?1)", [path_bytes(parent)])
+                    .unwrap();
+                let root = tx.last_insert_rowid();
+                let node = edit.insert_root(root);
+                folders.insert(parent.to_path_buf(), (node, root));
+                (node, root)
+            }
+        };
+        let id = edit.insert(parent, &tree::name_bytes(name), kind);
+        *counts.entry(root).or_default() += 1;
+        if kind == EntryKind::Directory {
+            folders.insert(path, (id, root));
+        }
+        edit.maybe_spill(&tx).unwrap();
+        entries += 1;
+    }
+    for (root, count) in counts {
+        tx.execute(
+            "UPDATE roots SET entry_count=?1 WHERE id=?2",
+            params![count, root],
+        )
+        .unwrap();
+    }
+    edit.flush(&tx).unwrap();
+    tx.commit().unwrap();
+    edit.install(&index.db).unwrap();
+    drop(folders);
+    index
+        .db
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    let built = start.elapsed();
+    let size = fs::metadata(&db).unwrap().len();
     println!(
-        "two-path rename delta: median {:.2?}, max {:.2?}",
-        samples[7], samples[14]
+        "{entries} entries built in {built:.2?}; database {size} bytes, {:.2} bytes per entry",
+        size as f64 / entries as f64
+    );
+    drop(index);
+    let open = Instant::now();
+    let index = Index::open_read_only(&db).unwrap();
+    index.search("warm-up", 1).unwrap();
+    println!("fresh reader opened and loaded in {:.2?}", open.elapsed());
+    let memory = index.tree.borrow().memory_bytes();
+    println!(
+        "in-memory segments: {memory} bytes, {:.2} bytes per entry",
+        memory as f64 / entries as f64
+    );
+    let queries: Vec<String> = std::env::var("SEARCHWIZ_BENCH_QUERIES")
+        .map(|text| text.split(';').map(str::to_owned).collect())
+        .unwrap_or_else(|_| {
+            [
+                "readme",
+                "e",
+                "zz",
+                "*.pdf",
+                "karta*.jpg",
+                "ext:jpg;png",
+                "report 2024",
+                "node_modules\\lodash",
+                "regex:^img_\\d+\\.jpe?g$",
+                "qqqqxyz",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        });
+    for query in queries {
+        let mut samples = Vec::new();
+        let mut found = 0;
+        for _ in 0..9 {
+            let now = Instant::now();
+            found = index.search(&query, 80).unwrap().len();
+            samples.push(now.elapsed());
+        }
+        let (median, max) = median_and_max(samples);
+        println!("{query:?}: {found} hits, median {median:.2?}, max {max:.2?}");
+    }
+}
+
+/// Convert a copy of an older index in place and report time and size. Set
+/// SEARCHWIZ_BENCH_UPGRADE to the copy; it is modified.
+#[test]
+#[ignore = "requires SEARCHWIZ_BENCH_UPGRADE"]
+fn benchmark_legacy_upgrade() {
+    let db = PathBuf::from(std::env::var_os("SEARCHWIZ_BENCH_UPGRADE").unwrap());
+    let size = |path: &Path| {
+        ["", "-wal"].iter().fold(0, |total, suffix| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            total + fs::metadata(name).map_or(0, |info| info.len())
+        })
+    };
+    let before = size(&db);
+    let started = Instant::now();
+    let index = Index::open(&db).unwrap();
+    let elapsed = started.elapsed();
+    let stats = index.stats().unwrap();
+    drop(index);
+    println!(
+        "{} entries converted in {elapsed:.2?}; {before} bytes before, {} bytes after",
+        stats.entries,
+        size(&db)
+    );
+    let reader = Index::open_read_only(&db).unwrap();
+    let started = Instant::now();
+    let hits = reader.search("readme", 80).unwrap();
+    println!(
+        "first search after conversion: {} hits in {:.2?}",
+        hits.len(),
+        started.elapsed()
     );
 }

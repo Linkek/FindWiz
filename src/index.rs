@@ -1,16 +1,26 @@
 //! Local filename index. The first scan publishes batches; subsequent rebuilds
 //! keep the last complete snapshot available. File contents are never opened.
+//!
+//! Entries are stored as a tree of names (see `tree`), searched in memory
+//! (see `engine`) and persisted in SQLite for transactions and crash safety.
 
 pub(crate) mod boundary;
+mod engine;
 mod live;
 mod native_path;
+pub mod query;
 mod storage;
+mod sync;
+mod tree;
 mod wal;
 #[cfg(windows)]
 mod windows_dirs;
 use boundary::Mounts;
+pub use engine::MemoryPin;
 pub use live::IndexProgress;
+pub use query::{Query, QueryError};
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -25,65 +35,41 @@ use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata};
 use caseless::Caseless;
-use native_path::{indexed_parts, read_joined, read_path};
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, Statement, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 #[cfg(windows)]
 use windows_dirs::read_entries;
 
+use engine::{Edit, Tree};
+use native_path::read_path;
+use sync::Sync;
+
 const APPLICATION_ID: i32 = 0x4649_4e44;
-const SCHEMA_VERSION: i32 = 3;
-const SEARCH_BATCH: i64 = 8192;
+const SCHEMA_VERSION: i32 = 4;
 const MAX_ISSUES: usize = 32;
 const MAX_DEPTH: usize = 128;
-
-const SCHEMA: &str = "
-    CREATE TABLE roots (
-        id INTEGER PRIMARY KEY,
-        path BLOB NOT NULL UNIQUE,
-        entry_count INTEGER NOT NULL DEFAULT 0
-    );
-";
-
-const ENTRY_SCHEMA: &str = "
-    CREATE TABLE path_parents (
-        id INTEGER PRIMARY KEY,
-        path BLOB NOT NULL UNIQUE
-    );
-    CREATE TABLE entries (
-        id INTEGER PRIMARY KEY,
-        root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
-        parent_id INTEGER NOT NULL REFERENCES path_parents(id),
-        path BLOB NOT NULL,
-        search_key TEXT NOT NULL,
-        kind INTEGER NOT NULL,
-        UNIQUE(parent_id, path)
-    );
-    CREATE INDEX entries_by_root ON entries(root_id);
-    CREATE INDEX entries_by_name ON entries(search_key);
-    CREATE VIRTUAL TABLE name_search USING fts5(
-        search_key, content='entries', content_rowid='id', tokenize='trigram case_sensitive 1',
-        detail=none, columnsize=0
-    );
-    CREATE TRIGGER clean_path_parent AFTER DELETE ON entries
-    WHEN NOT EXISTS(SELECT 1 FROM entries WHERE parent_id=OLD.parent_id)
-    BEGIN DELETE FROM path_parents WHERE id=OLD.parent_id; END;
-";
 
 #[derive(Debug)]
 pub enum IndexError {
     Database(rusqlite::Error),
-    DatabasePath { path: PathBuf, source: io::Error },
+    DatabasePath {
+        path: PathBuf,
+        source: io::Error,
+    },
     UnsupportedDatabase,
-    Root { path: PathBuf, source: io::Error },
+    /// The index uses an older format that the background service converts.
+    NeedsUpgrade,
+    Root {
+        path: PathBuf,
+        source: io::Error,
+    },
     UnknownRoot(PathBuf),
     IncompleteIndex,
     Superseded,
     Cancelled,
     TimedOut,
+    Query(String),
 }
 
 impl fmt::Display for IndexError {
@@ -100,6 +86,10 @@ impl fmt::Display for IndexError {
             Self::UnsupportedDatabase => {
                 write!(out, "This database is not a supported SearchWiz index")
             }
+            Self::NeedsUpgrade => write!(
+                out,
+                "The index is being converted to the compact format. Search resumes when it finishes."
+            ),
             Self::Root { path, source } => {
                 write!(out, "Unable to index {}: {source}", path.display())
             }
@@ -108,6 +98,7 @@ impl fmt::Display for IndexError {
             Self::Superseded => write!(out, "A newer indexing pass replaced this scan"),
             Self::Cancelled => write!(out, "Cancelled"),
             Self::TimedOut => write!(out, "The search exceeded its time limit"),
+            Self::Query(message) => out.write_str(message),
         }
     }
 }
@@ -129,8 +120,14 @@ impl From<rusqlite::Error> for IndexError {
     }
 }
 
+impl From<QueryError> for IndexError {
+    fn from(error: QueryError) -> Self {
+        Self::Query(error.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(i64)]
+#[repr(u8)]
 pub enum EntryKind {
     File = 0,
     Directory = 1,
@@ -177,10 +174,9 @@ impl RebuildReport {
 
 pub struct Index {
     db: Connection,
+    tree: RefCell<Tree>,
     excluded: Vec<ExcludedDirectory>,
     writable_wal: Option<PathBuf>,
-    // A pre-upgrade reader can observe an upgrade committed by the writer.
-    legacy_reader: bool,
 }
 
 impl Index {
@@ -202,17 +198,19 @@ impl Index {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let db = Connection::open_with_flags(database_path(path)?, flags)?;
         db.busy_timeout(Duration::ZERO)?;
-        if supported_database(database_version(&db)?) {
+        if database_version(&db)?.0 == APPLICATION_ID {
             wal::reclaim(&db, &wal);
         }
         Ok(())
     }
 
     /// Open a local database. Use separate connections for concurrent readers.
+    /// An index in an older format is converted in place.
     pub fn open(path: &Path) -> Result<Self, IndexError> {
         Self::open_writable(path, OpenFlags::SQLITE_OPEN_CREATE, true)
     }
 
+    /// Open an existing database for writing without creating one.
     pub(crate) fn open_existing(path: &Path) -> Result<Self, IndexError> {
         Self::open_writable(path, OpenFlags::empty(), false)
     }
@@ -232,16 +230,15 @@ impl Index {
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "trusted_schema", false)?;
         let version = database_version(&db)?;
-        let mut upgraded = false;
         let writable_wal = (database != Path::new(":memory:")).then(|| wal::path(&database));
         db.pragma_update(None, "journal_size_limit", wal::RETAINED_BYTES)?;
-        if supported_database(version)
+        if version.0 == APPLICATION_ID
             && let Some(path) = &writable_wal
         {
             wal::reclaim(&db, path);
         }
-        if matches!(version, (0, 0) | (APPLICATION_ID, 1 | 2)) {
-            storage::register_legacy_functions(&db)?;
+        let mut upgraded = false;
+        if matches!(version, (0, 0)) || legacy_database(version) {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (application_id, version) = database_version(&tx)?;
             if (application_id, version) == (0, 0) {
@@ -253,13 +250,13 @@ impl Index {
                 if occupied {
                     return Err(IndexError::UnsupportedDatabase);
                 }
-                tx.execute_batch(SCHEMA)?;
-                tx.execute_batch(ENTRY_SCHEMA)?;
+                tx.execute_batch(engine::SCHEMA)?;
+                engine::start_clock(&tx)?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
-            } else if matches!((application_id, version), (APPLICATION_ID, 1 | 2)) {
-                storage::upgrade_legacy(tx, &database)?;
+            } else if legacy_database((application_id, version)) {
+                storage::upgrade_legacy(tx, &database, version)?;
                 upgraded = true;
             } else {
                 tx.commit()?;
@@ -282,32 +279,33 @@ impl Index {
         }
         Ok(Self {
             db,
+            tree: RefCell::new(Tree::for_database(&database)),
             excluded: Vec::new(),
             writable_wal,
-            legacy_reader: false,
         })
     }
 
     /// Open an existing index without initializing or writing its schema.
+    /// An older format opens too: its stats and roots are readable, and
+    /// search reports [`IndexError::NeedsUpgrade`] until a writer converts it.
     pub fn open_read_only(path: &Path) -> Result<Self, IndexError> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let db = Connection::open_with_flags(database_path(path)?, flags)?;
+        let database = database_path(path)?;
+        let db = Connection::open_with_flags(&database, flags)?;
         db.busy_timeout(Duration::from_millis(15))?;
         db.pragma_update(None, "trusted_schema", false)?;
-        let version = database_version(&db)?;
-        if !supported_database(version) {
-            return Err(IndexError::UnsupportedDatabase);
-        }
-        if matches!(version, (APPLICATION_ID, 1 | 2)) {
-            storage::register_legacy_functions(&db)?;
+        match database_version(&db)? {
+            (APPLICATION_ID, SCHEMA_VERSION) => {}
+            version if legacy_database(version) => {}
+            _ => return Err(IndexError::UnsupportedDatabase),
         }
         Ok(Self {
             db,
+            tree: RefCell::new(Tree::for_database(&database)),
             excluded: Vec::new(),
             writable_wal: None,
-            legacy_reader: version.1 != SCHEMA_VERSION,
         })
     }
 
@@ -359,28 +357,33 @@ impl Index {
             .pragma_query_value(None, "data_version", |row| row.get(0))?)
     }
 
+    /// Keep this database's in-memory tree loaded after the handle closes, so
+    /// the next handle in this process opens without reloading it.
+    pub fn pin_memory(&self) -> Option<MemoryPin> {
+        self.tree.borrow().pin()
+    }
+
+    /// Whether this index still uses an older format that a writer converts
+    /// on its first open.
+    pub fn needs_upgrade(&self) -> Result<bool, IndexError> {
+        Ok(legacy_database(database_version(&self.db)?))
+    }
+
+    /// Load committed changes into the in-memory view.
+    fn refresh(&self) -> Result<std::cell::RefMut<'_, Tree>, IndexError> {
+        let mut tree = self.tree.borrow_mut();
+        let read = self.db.unchecked_transaction()?;
+        if legacy_database(database_version(&read)?) {
+            return Err(IndexError::NeedsUpgrade);
+        }
+        tree.refresh(&read)?;
+        read.commit()?;
+        Ok(tree)
+    }
+
     /// Check exact membership of a stored native path in the current snapshot.
     pub fn contains_path(&self, path: &Path) -> Result<bool, IndexError> {
-        let path = path_bytes(path);
-        if !self.legacy_reader {
-            return Ok(contains_compact_path(&self.db, &path)?);
-        }
-        let read = self.db.unchecked_transaction()?;
-        let exists = match database_version(&read)?.1 {
-            1 => read
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM entries WHERE path=?1)")?
-                .query_row([path], |row| row.get(0))?,
-            2 => read
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM entries
-                 WHERE findwiz_path_key(path)=findwiz_path_key(?1) AND path=?1)",
-                )?
-                .query_row([path], |row| row.get(0))?,
-            SCHEMA_VERSION => contains_compact_path(&read, &path)?,
-            _ => return Err(IndexError::UnsupportedDatabase),
-        };
-        read.commit()?;
-        Ok(exists)
+        Ok(self.refresh()?.contains_path(path))
     }
 
     /// Publish an initial index in batches, or replace a complete index atomically.
@@ -405,15 +408,21 @@ impl Index {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let report = rebuild_snapshot(&tx, &roots, &configured, cancel, &mut |sample| {
-            if sample.entry.is_some() && sample.report.entries.is_multiple_of(1024) {
-                progress(sample.report.entries);
-            }
-            Ok(())
-        })?;
+        let tree = self.tree.get_mut();
+        tree.refresh(&tx)?;
+        let mut edit = Edit::new(tree);
+        let report =
+            rebuild_snapshot(&tx, &mut edit, &roots, &configured, cancel, &mut |sample| {
+                if sample.entry.is_some() && sample.report.entries.is_multiple_of(1024) {
+                    progress(sample.report.entries);
+                }
+                Ok(())
+            })?;
         live::complete_scan(&tx)?;
         check_cancel(cancel)?;
+        edit.flush(&tx)?;
         tx.commit()?;
+        edit.install(&self.db)?;
         self.reclaim_wal();
         progress(report.entries);
         Ok(report)
@@ -453,8 +462,12 @@ impl Index {
             ..Default::default()
         };
         let mut directories = 0;
-        wal::reconcile_root(
+        let tree = self.tree.get_mut();
+        tree.refresh(&tx)?;
+        let mut edit = Edit::new(tree);
+        sync::reconcile_root(
             &tx,
+            &mut edit,
             (id, &root),
             &configured,
             cancel,
@@ -463,7 +476,9 @@ impl Index {
             &mut |_| Ok(()),
         )?;
         check_cancel(cancel)?;
+        edit.flush(&tx)?;
         tx.commit()?;
+        edit.install(&self.db)?;
         self.reclaim_wal();
         Ok(report)
     }
@@ -489,96 +504,103 @@ impl Index {
         let mounts = Mounts::read();
         let mut seen = HashSet::new();
         let mut changed = 0;
-        {
-            let mut writer = EntryWriter::new(&tx)?;
-            for path in paths {
-                check_cancel(cancel)?;
-                let path = absolute_path(path)?;
-                if self
-                    .excluded
-                    .iter()
-                    .any(|excluded| excluded.contains(&path))
-                    || !seen.insert(path.clone())
-                {
-                    continue;
-                }
-                let old = existing_entry(&tx, &path)?;
-                let Some((root_id, root)) = roots.iter().find(|(_, root)| path.starts_with(root))
-                else {
-                    // A notifier can use a different spelling of a root or
-                    // report a change to an ancestor. Let the caller reconcile
-                    // instead of silently losing an in-scope change.
-                    return Ok(FileChanges::RebuildRequired);
-                };
-                if mounts.crosses_mount(root, &path) {
-                    if old.is_some() {
-                        return Ok(FileChanges::RebuildRequired);
-                    }
-                    continue;
-                }
-                if path == *root
-                    || old
-                        .as_ref()
-                        .is_some_and(|entry| entry.kind == EntryKind::Directory)
-                {
-                    return Ok(FileChanges::RebuildRequired);
-                }
-                let Some(name) = path.file_name() else {
-                    return Ok(FileChanges::RebuildRequired);
-                };
-                let parent = path.parent().unwrap();
-                let parent = open_scoped_parent(root, parent);
-                let kind = match parent.and_then(|parent| {
-                    parent
-                        .map(|parent| parent.symlink_metadata(name))
-                        .transpose()
-                }) {
-                    Ok(Some(metadata)) => Some(metadata_kind(&metadata)),
-                    Ok(None) if old.is_none() => continue,
-                    Ok(None) => return Ok(FileChanges::RebuildRequired),
-                    Err(error)
-                        if error.kind() == io::ErrorKind::NotFound
-                            && root_id_if_accessible(root) =>
-                    {
-                        None
-                    }
-                    Err(_) => return Ok(FileChanges::RebuildRequired),
-                };
-                if kind == Some(EntryKind::Directory) {
-                    return Ok(FileChanges::RebuildRequired);
-                }
-                if kind == old.as_ref().map(|entry| entry.kind) {
-                    continue;
-                }
-                let key = search_key(&name.to_string_lossy());
-                #[cfg(windows)]
-                if old.is_none() && kind.is_some() && has_case_alias(&tx, &path, &key)? {
-                    return Ok(FileChanges::RebuildRequired);
-                }
-                if let Some(old) = old {
-                    tx.execute(
-                        "INSERT INTO name_search(name_search, rowid, search_key) VALUES('delete', ?1, ?2)",
-                        params![old.id, old.key],
-                    )?;
-                    tx.execute("DELETE FROM entries WHERE id=?1", [old.id])?;
-                    writer.last_parent = None;
-                    tx.execute(
-                        "UPDATE roots SET entry_count=entry_count-1 WHERE id=?1",
-                        [old.root_id],
-                    )?;
-                }
-                if let Some(kind) = kind {
-                    writer.insert(*root_id, &path, &key, kind)?;
-                    tx.execute(
-                        "UPDATE roots SET entry_count=entry_count+1 WHERE id=?1",
-                        [root_id],
-                    )?;
-                }
-                changed += 1;
+        let tree = self.tree.get_mut();
+        tree.refresh(&tx)?;
+        let mut edit = Edit::new(tree);
+        for path in paths {
+            check_cancel(cancel)?;
+            let path = absolute_path(path)?;
+            if self
+                .excluded
+                .iter()
+                .any(|excluded| excluded.contains(&path))
+                || !seen.insert(path.clone())
+            {
+                continue;
             }
+            let Some((root_id, root)) = roots.iter().find(|(_, root)| path.starts_with(root))
+            else {
+                // A notifier can use a different spelling of a root or
+                // report a change to an ancestor. Let the caller reconcile
+                // instead of silently losing an in-scope change.
+                return Ok(FileChanges::RebuildRequired);
+            };
+            let Some(root_node) = edit.root_node(*root_id) else {
+                return Ok(FileChanges::RebuildRequired);
+            };
+            let relative = path.strip_prefix(root).unwrap_or(Path::new(""));
+            let old = edit.lookup(root_node, relative);
+            if mounts.crosses_mount(root, &path) {
+                if old.is_some() {
+                    return Ok(FileChanges::RebuildRequired);
+                }
+                continue;
+            }
+            if path == *root
+                || old
+                    .as_ref()
+                    .is_some_and(|(_, kind)| *kind == EntryKind::Directory as u8)
+            {
+                return Ok(FileChanges::RebuildRequired);
+            }
+            let Some(name) = path.file_name() else {
+                return Ok(FileChanges::RebuildRequired);
+            };
+            let parent = path.parent().unwrap();
+            let opened = open_scoped_parent(root, parent);
+            let kind = match opened.and_then(|parent| {
+                parent
+                    .map(|parent| parent.symlink_metadata(name))
+                    .transpose()
+            }) {
+                Ok(Some(metadata)) => Some(metadata_kind(&metadata)),
+                Ok(None) if old.is_none() => continue,
+                Ok(None) => return Ok(FileChanges::RebuildRequired),
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound && root_id_if_accessible(root) =>
+                {
+                    None
+                }
+                Err(_) => return Ok(FileChanges::RebuildRequired),
+            };
+            if kind == Some(EntryKind::Directory) {
+                return Ok(FileChanges::RebuildRequired);
+            }
+            if kind.map(|kind| kind as u8) == old.map(|(_, kind)| kind) {
+                continue;
+            }
+            let parent_relative = parent.strip_prefix(root).unwrap_or(Path::new(""));
+            let Some((parent_id, parent_kind)) = edit.lookup(root_node, parent_relative) else {
+                return Ok(FileChanges::RebuildRequired);
+            };
+            if parent_kind != EntryKind::Directory as u8 {
+                return Ok(FileChanges::RebuildRequired);
+            }
+            let name = tree::name_bytes(name);
+            #[cfg(windows)]
+            if old.is_none() && kind.is_some() && edit.has_case_alias(parent_id, &name) {
+                return Ok(FileChanges::RebuildRequired);
+            }
+            if let Some((old_id, _)) = old {
+                edit.remove(old_id);
+                tx.execute(
+                    "UPDATE roots SET entry_count=entry_count-1 WHERE id=?1",
+                    [root_id],
+                )?;
+            }
+            if let Some(kind) = kind {
+                edit.insert(parent_id, &name, kind);
+                tx.execute(
+                    "UPDATE roots SET entry_count=entry_count+1 WHERE id=?1",
+                    [root_id],
+                )?;
+            }
+            changed += 1;
         }
         check_cancel(cancel)?;
+        edit.flush(&tx)?;
         tx.commit()?;
+        edit.install(&self.db)?;
         self.reclaim_wal();
         Ok(FileChanges::Applied { changed })
     }
@@ -587,8 +609,8 @@ impl Index {
         self.search_cancellable(query, limit, &AtomicBool::new(false))
     }
 
-    /// Bound SQLite work as well as result decoding. Intended for search clients
-    /// that must return promptly even when a query has no matches.
+    /// Bound the work of a search. Intended for search clients that must
+    /// return promptly even when a query has no matches.
     pub fn search_with_deadline(
         &mut self,
         query: &str,
@@ -598,18 +620,17 @@ impl Index {
         if Instant::now() >= deadline {
             return Err(IndexError::TimedOut);
         }
-        self.db
-            .progress_handler(2000, Some(move || Instant::now() >= deadline))?;
-        let result = self.search(query, limit);
-        self.db.progress_handler(0, None::<fn() -> bool>)?;
+        let parsed = Query::parse(query)?;
+        let result = self.run(&parsed, limit, &AtomicBool::new(false), Some(deadline));
         if Instant::now() >= deadline {
             return Err(IndexError::TimedOut);
         }
         result
     }
 
-    /// Literal Unicode caseless substring search. Exact names come first, then
-    /// names beginning with the query, then the remaining matches.
+    /// Search names with the query syntax in docs/search-syntax.md. Exact
+    /// names come first, then names beginning with the first word, then the
+    /// remaining matches in folder order.
     pub fn search_cancellable(
         &self,
         query: &str,
@@ -617,182 +638,28 @@ impl Index {
         cancel: &AtomicBool,
     ) -> Result<Vec<SearchHit>, IndexError> {
         check_cancel(cancel)?;
-        if query.is_empty() || limit == 0 || query.contains('\0') {
+        if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let needle = search_key(query);
-        let upper = prefix_end(&needle);
-        let mut hits = Vec::with_capacity(limit.min(128));
+        let parsed = Query::parse(query)?;
+        self.run(&parsed, limit, cancel, None)
+    }
 
-        // All phases read the same snapshot, including when a rebuild commits
-        // between two statements on a separate connection.
-        let read = self.db.unchecked_transaction()?;
-        let compact = !self.legacy_reader || database_version(&read)?.1 == SCHEMA_VERSION;
-        if let Some(upper) = upper.as_deref() {
-            let mut prefix = read.prepare_cached(if compact {
-                "SELECT e.path, e.kind, p.path FROM entries e
-                 CROSS JOIN path_parents p ON p.id=e.parent_id
-                 WHERE e.search_key>=?1 AND e.search_key<?2 ORDER BY e.search_key, e.id LIMIT ?3"
-            } else {
-                "SELECT path, kind FROM entries WHERE search_key>=?1 AND search_key<?2
-                 ORDER BY search_key, id LIMIT ?3"
-            })?;
-            let mut rows = prefix.query(params![needle, upper, db_limit(limit)])?;
-            while let Some(row) = rows.next()? {
-                check_cancel(cancel)?;
-                hits.push(read_hit(row, compact)?);
-            }
-        } else {
-            let mut highest = read.prepare_cached(if compact {
-                "SELECT e.path, e.kind, p.path FROM entries e
-                 CROSS JOIN path_parents p ON p.id=e.parent_id
-                 WHERE e.search_key>=?1 ORDER BY e.search_key, e.id LIMIT ?2"
-            } else {
-                "SELECT path, kind FROM entries WHERE search_key>=?1 ORDER BY search_key, id LIMIT ?2"
-            })?;
-            let mut rows = highest.query(params![needle, db_limit(limit)])?;
-            while let Some(row) = rows.next()? {
-                check_cancel(cancel)?;
-                hits.push(read_hit(row, compact)?);
-            }
-        }
-
-        if hits.len() < limit {
-            if needle.chars().take(3).count() == 3 {
-                let literal = if compact {
-                    trigram_filter(&needle)
-                } else {
-                    fts_literal(&needle)
-                };
-                let mut substring = read.prepare_cached(if compact {
-                    "SELECT e.path, e.kind, p.path FROM name_search
-                     CROSS JOIN entries e ON e.id=name_search.rowid
-                     CROSS JOIN path_parents p ON p.id=e.parent_id
-                     WHERE name_search MATCH ?1 AND instr(e.search_key, ?2)>1 LIMIT ?3"
-                } else {
-                    "SELECT e.path, e.kind FROM name_search f CROSS JOIN entries e ON e.id=f.rowid
-                     WHERE f.search_key MATCH ?1 AND instr(e.search_key, ?2)>1 LIMIT ?3"
-                })?;
-                let mut rows =
-                    substring.query(params![literal, needle, db_limit(limit - hits.len())])?;
-                while let Some(row) = rows.next()? {
-                    check_cancel(cancel)?;
-                    hits.push(read_hit(row, compact)?);
-                }
-            } else {
-                search_short(&read, &needle, limit, compact, cancel, &mut hits)?;
-            }
-        }
-
-        check_cancel(cancel)?;
-        read.commit()?;
-        Ok(hits)
+    fn run(
+        &self,
+        query: &Query,
+        limit: usize,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<SearchHit>, IndexError> {
+        let mut tree = self.refresh()?;
+        tree.search(query, limit, cancel, deadline)
     }
 }
 
-fn contains_compact_path(db: &Connection, path: &[u8]) -> rusqlite::Result<bool> {
-    let (parent, leaf) = indexed_parts(path)?;
-    db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM path_parents p
-         CROSS JOIN entries e ON e.parent_id=p.id WHERE p.path=?1 AND e.path=?2)",
-    )?
-    .query_row(params![parent, leaf], |row| row.get(0))
-}
-
-fn fts_literal(text: &str) -> String {
-    format!("\"{}\"", text.replace('"', "\"\""))
-}
-
-// Non-positional postings cannot answer an entire phrase. Use spaced trigrams
-// to narrow candidates, then verify every match against the original key.
-fn trigram_filter(needle: &str) -> String {
-    let starts: Vec<_> = needle
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain([needle.len()])
-        .collect();
-    let last = starts.len() - 4;
-    let mut grams = Vec::with_capacity(3);
-    for i in [0, last / 2, last] {
-        let gram = &needle[starts[i]..starts[i + 3]];
-        if !grams.contains(&gram) {
-            grams.push(gram);
-        }
-    }
-    grams
-        .into_iter()
-        .map(fts_literal)
-        .collect::<Vec<_>>()
-        .join(" AND ")
-}
-
-fn search_short(
-    db: &Connection,
-    needle: &str,
-    limit: usize,
-    compact: bool,
-    cancel: &AtomicBool,
-    hits: &mut Vec<SearchHit>,
-) -> Result<(), IndexError> {
-    let order_key = |row: &Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
-    let last = db
-        .prepare_cached(
-            "SELECT search_key, id FROM entries ORDER BY search_key DESC, id DESC LIMIT 1",
-        )?
-        .query_row([], order_key)
-        .optional()?;
-    let Some(last) = last else { return Ok(()) };
-    let mut boundary = db.prepare_cached(
-        "SELECT search_key, id FROM entries WHERE (search_key, id)>(?1, ?2)
-         ORDER BY search_key, id LIMIT 1 OFFSET ?3",
-    )?;
-    // Both the window bound and the substring test use the covering name
-    // index. Only actual hits need a lookup of the native path in entries.
-    let mut batch = db.prepare_cached(if compact {
-        "WITH hits AS MATERIALIZED (
-            SELECT id FROM entries WHERE (search_key, id)>(?1, ?2)
-              AND (search_key, id)<=(?3, ?4) AND instr(search_key, ?5)>1
-            ORDER BY search_key, id LIMIT ?6
-         )
-         SELECT e.path, e.kind, p.path FROM hits CROSS JOIN entries e ON e.id=hits.id
-         CROSS JOIN path_parents p ON p.id=e.parent_id"
-    } else {
-        "WITH hits AS MATERIALIZED (
-            SELECT id FROM entries WHERE (search_key, id)>(?1, ?2)
-              AND (search_key, id)<=(?3, ?4) AND instr(search_key, ?5)>1
-            ORDER BY search_key, id LIMIT ?6
-         )
-         SELECT e.path, e.kind FROM hits CROSS JOIN entries e ON e.id=hits.id"
-    })?;
-    let mut after = (String::new(), 0);
-    while hits.len() < limit {
-        check_cancel(cancel)?;
-        let next = boundary
-            .query_row(params![after.0, after.1, SEARCH_BATCH - 1], order_key)
-            .optional()?;
-        let through = next.as_ref().unwrap_or(&last);
-        let mut rows = batch.query(params![
-            after.0,
-            after.1,
-            through.0,
-            through.1,
-            needle,
-            db_limit(limit - hits.len())
-        ])?;
-        while let Some(row) = rows.next()? {
-            check_cancel(cancel)?;
-            hits.push(read_hit(row, compact)?);
-        }
-        if *through == last {
-            break;
-        }
-        after = next.unwrap();
-    }
-    Ok(())
-}
-
-fn db_limit(limit: usize) -> i64 {
-    i64::try_from(limit).unwrap_or(i64::MAX)
+/// Formats before the compact tree: full paths (1, 2) and parent paths (3).
+fn legacy_database(version: (i32, i32)) -> bool {
+    matches!(version, (APPLICATION_ID, 1..=3))
 }
 
 fn database_version(db: &Connection) -> rusqlite::Result<(i32, i32)> {
@@ -801,10 +668,6 @@ fn database_version(db: &Connection) -> rusqlite::Result<(i32, i32)> {
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
-}
-
-fn supported_database(version: (i32, i32)) -> bool {
-    matches!(version, (APPLICATION_ID, 1..=SCHEMA_VERSION))
 }
 
 fn database_path(path: &Path) -> Result<PathBuf, IndexError> {
@@ -847,76 +710,10 @@ fn regular_database_file(metadata: &fs::Metadata) -> bool {
     metadata.is_file()
 }
 
-fn read_hit(row: &Row<'_>, compact: bool) -> rusqlite::Result<SearchHit> {
-    let path = if compact {
-        read_joined(row, 0, 2)?
-    } else {
-        read_path(row, 0)?
-    };
-    let kind = read_kind(row, 1)?;
-    Ok(SearchHit { path, kind })
-}
-
-fn read_kind(row: &Row<'_>, column: usize) -> rusqlite::Result<EntryKind> {
-    let raw = row.get::<_, i64>(column)?;
-    match raw {
-        0 => Ok(EntryKind::File),
-        1 => Ok(EntryKind::Directory),
-        2 => Ok(EntryKind::Symlink),
-        3 => Ok(EntryKind::Other),
-        _ => Err(rusqlite::Error::IntegralValueOutOfRange(column, raw)),
-    }
-}
-
-struct ExistingEntry {
-    id: i64,
-    root_id: i64,
-    key: String,
-    kind: EntryKind,
-}
-
-fn existing_entry(db: &Connection, path: &Path) -> rusqlite::Result<Option<ExistingEntry>> {
-    let path = path_bytes(path);
-    let (parent, leaf) = indexed_parts(&path)?;
-    db.prepare_cached(
-        "SELECT e.id, e.root_id, e.search_key, e.kind FROM path_parents p
-         CROSS JOIN entries e ON e.parent_id=p.id WHERE p.path=?1 AND e.path=?2",
-    )?
-    .query_row(params![parent, leaf], |row| {
-        Ok(ExistingEntry {
-            id: row.get(0)?,
-            root_id: row.get(1)?,
-            key: row.get(2)?,
-            kind: read_kind(row, 3)?,
-        })
-    })
-    .optional()
-}
-
 fn stored_roots(db: &Connection) -> rusqlite::Result<Vec<(i64, PathBuf)>> {
     db.prepare("SELECT id, path FROM roots ORDER BY id")?
         .query_map([], |row| Ok((row.get(0)?, read_path(row, 1)?)))?
         .collect()
-}
-
-// By default Windows resolves a case-only rename's old spelling too. An
-// existing alias requires enumerating its root to determine the exact names,
-// including on directories where Windows enables case-sensitive lookup.
-#[cfg(windows)]
-fn has_case_alias(db: &Connection, path: &Path, key: &str) -> rusqlite::Result<bool> {
-    let folded = search_key(&path.to_string_lossy());
-    let mut statement = db.prepare_cached(
-        "SELECT e.path, p.path FROM entries e CROSS JOIN path_parents p ON p.id=e.parent_id
-         WHERE e.search_key=?1",
-    )?;
-    let mut rows = statement.query([key])?;
-    while let Some(row) = rows.next()? {
-        let candidate = read_joined(row, 0, 1)?;
-        if search_key(&candidate.to_string_lossy()) == folded {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn root_id_if_accessible(root: &Path) -> bool {
@@ -936,21 +733,6 @@ fn search_key(text: &str) -> String {
     } else {
         text.nfd().default_case_fold().nfc().collect()
     }
-}
-
-fn prefix_end(needle: &str) -> Option<String> {
-    for (offset, ch) in needle.char_indices().rev() {
-        let upper = match ch as u32 + 1 {
-            0xd800 => char::from_u32(0xe000),
-            other => char::from_u32(other),
-        };
-        if let Some(upper) = upper {
-            let mut end = needle[..offset].to_owned();
-            end.push(upper);
-            return Some(end);
-        }
-    }
-    None
 }
 
 pub(crate) fn normalize_root(path: &Path) -> Result<PathBuf, IndexError> {
@@ -1118,7 +900,7 @@ struct Scan<'a> {
 
 struct ScanSample<'a> {
     path: &'a Path,
-    entry: Option<(&'a str, EntryKind)>,
+    entry: Option<EntryKind>,
     report: &'a RebuildReport,
     directories: u64,
 }
@@ -1128,15 +910,9 @@ struct ReadEntry {
     kind: io::Result<EntryKind>,
 }
 
-fn reset_entries(db: &Connection) -> Result<(), IndexError> {
-    db.execute_batch(
-        "INSERT INTO name_search(name_search) VALUES('delete-all'); DELETE FROM roots;",
-    )?;
-    Ok(())
-}
-
 fn rebuild_snapshot(
     db: &Connection,
+    edit: &mut Edit<'_>,
     roots: &[PathBuf],
     configured: &ConfiguredRoots,
     cancel: &AtomicBool,
@@ -1157,16 +933,14 @@ fn rebuild_snapshot(
     let reuse =
         !retained.is_empty() && retained.iter().zip(roots).all(|((_, old), new)| old == new);
     if !reuse {
-        reset_entries(db)?;
+        edit.clear(db)?;
     } else {
         for (id, path) in &previous {
             if !roots.contains(path) {
                 check_cancel(cancel)?;
-                db.execute(
-                    "INSERT INTO name_search(name_search, rowid, search_key)
-                     SELECT 'delete', id, search_key FROM entries WHERE root_id=?1",
-                    [id],
-                )?;
+                if let Some(node) = edit.root_node(*id) {
+                    edit.remove(node);
+                }
                 db.execute("DELETE FROM roots WHERE id=?1", [id])?;
             }
         }
@@ -1174,8 +948,9 @@ fn rebuild_snapshot(
     for root in roots {
         check_cancel(cancel)?;
         if reuse && let Some((id, _)) = retained.iter().find(|(_, path)| path == root) {
-            wal::reconcile_root(
+            sync::reconcile_root(
                 db,
+                edit,
                 (*id, root),
                 configured,
                 cancel,
@@ -1187,8 +962,9 @@ fn rebuild_snapshot(
         }
         db.execute("INSERT INTO roots(path) VALUES(?1)", [path_bytes(root)])?;
         let id = db.last_insert_rowid();
+        let node = edit.insert_root(id);
         let before = report.entries;
-        let mut writer = EntryWriter::new(db)?;
+        let mut sync = Sync::new(root, node, true);
         scan_root(
             root,
             configured,
@@ -1196,72 +972,20 @@ fn rebuild_snapshot(
             &mut report,
             &mut directories,
             &mut |sample| {
-                if let Some((key, kind)) = sample.entry {
-                    writer.insert(id, sample.path, key, kind)?;
+                if let Some(kind) = sample.entry {
+                    sync.entry(edit, sample.path, kind);
+                    edit.maybe_spill(db)?;
                 }
                 visit(sample)
             },
         )?;
+        sync.finish(edit);
         db.execute(
             "UPDATE roots SET entry_count=?1 WHERE id=?2",
             params![(report.entries - before) as i64, id],
         )?;
     }
     Ok(report)
-}
-
-struct EntryWriter<'db> {
-    entries: Statement<'db>,
-    postings: Statement<'db>,
-    find_parent: Statement<'db>,
-    insert_parent: Statement<'db>,
-    last_parent: Option<(Vec<u8>, i64)>,
-}
-
-impl<'db> EntryWriter<'db> {
-    fn new(db: &'db Connection) -> rusqlite::Result<Self> {
-        Ok(Self {
-            entries: db.prepare(
-                "INSERT INTO entries(root_id, parent_id, path, search_key, kind)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
-            )?,
-            postings: db.prepare("INSERT INTO name_search(rowid, search_key) VALUES(?1, ?2)")?,
-            find_parent: db.prepare("SELECT id FROM path_parents WHERE path=?1")?,
-            insert_parent: db.prepare("INSERT INTO path_parents(path) VALUES(?1)")?,
-            last_parent: None,
-        })
-    }
-
-    fn insert(
-        &mut self,
-        root: i64,
-        path: &Path,
-        key: &str,
-        kind: EntryKind,
-    ) -> rusqlite::Result<()> {
-        let path = path_bytes(path);
-        let (parent, leaf) = indexed_parts(&path)?;
-        let parent_id = match &self.last_parent {
-            Some((cached, id)) if cached == parent => *id,
-            _ => {
-                let id = match self
-                    .find_parent
-                    .query_row([parent], |row| row.get(0))
-                    .optional()?
-                {
-                    Some(id) => id,
-                    None => self.insert_parent.insert([parent])?,
-                };
-                self.last_parent = Some((parent.to_vec(), id));
-                id
-            }
-        };
-        let id = self
-            .entries
-            .insert(params![root, parent_id, leaf, key, kind as i64])?;
-        self.postings.execute(params![id, key])?;
-        Ok(())
-    }
 }
 
 fn scan_root(
@@ -1384,11 +1108,10 @@ impl Scan<'_> {
         } else {
             None
         };
-        let key = search_key(&name.to_string_lossy());
         self.report.entries += 1;
         (self.visit)(ScanSample {
             path,
-            entry: Some((&key, kind)),
+            entry: Some(kind),
             report: self.report,
             directories: *self.directories,
         })?;
@@ -1493,5 +1216,6 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 
 #[cfg(test)]
 mod benchmark;
+
 #[cfg(test)]
 mod tests;

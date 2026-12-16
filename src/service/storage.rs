@@ -73,7 +73,7 @@ pub(super) fn relocate(dir: &Path, current: &StoredSettings, next: &Settings) ->
     let source_revision_unchanged;
     let mut undo = if source_stamp.is_some() {
         validate_sidecars(&source)?;
-        let mut reader = Index::open_read_only(&source).map_err(io::Error::other)?;
+        let mut reader = Index::open_source(&source).map_err(io::Error::other)?;
         let revision = reader.revision().map_err(io::Error::other)?;
         reader
             .compact_into(&destination, Arc::new(AtomicBool::new(false)))

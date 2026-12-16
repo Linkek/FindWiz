@@ -45,6 +45,9 @@ serde_json = "1"
 tempfile = "3"
 fs2 = "0.4"
 notify = "8"
+memchr = "2.7"
+regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode"] }
+zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 wiz-mounts = { git = "https://github.com/BatchRouter/CoreWiz.git", rev = "1fa481a1c7085cf87942520ec73e61e03dbf0997" }
@@ -52,14 +55,14 @@ wiz-mounts = { git = "https://github.com/BatchRouter/CoreWiz.git", rev = "1fa481
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_Search"] }
 winreg = "0.55"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Com", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Com", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [[bin]]
 name = "searchwiz-provider"
 path = "src/bin/searchwiz-provider.rs"
 required-features = ["gnome-search"]
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -71,3 +74,8 @@ futures-lite = { version = "2.7", optional = true }
 
 [build-dependencies]
 winresource = { version = "0.1.34", optional = true, default-features = false }
+
+[lints.rust]
+# Selects the row-index writer when the layout benchmark is copied into an
+# older source tree for comparison.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(searchwiz_row_index)"] }

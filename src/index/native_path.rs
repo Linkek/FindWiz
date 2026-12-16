@@ -3,8 +3,9 @@ use std::path::PathBuf;
 
 use rusqlite::{Error, Row, types::Type};
 
-// Store the last separator in the parent, so splitting and joining bytes is
-// lossless even for a verbatim Windows path or a non-Unicode native name.
+// Version 3 stored the last separator in the parent, so splitting and joining
+// bytes is lossless even for a verbatim Windows path or a non-Unicode name.
+#[cfg(test)]
 pub(super) fn split(bytes: &[u8]) -> Result<(&[u8], &[u8]), io::Error> {
     #[cfg(unix)]
     let split = bytes.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
@@ -20,10 +21,6 @@ pub(super) fn split(bytes: &[u8]) -> Result<(&[u8], &[u8]), io::Error> {
             .map_or(0, |i| (i + 1) * 2)
     };
     Ok(bytes.split_at(split))
-}
-
-pub(super) fn indexed_parts(bytes: &[u8]) -> rusqlite::Result<(&[u8], &[u8])> {
-    split(bytes).map_err(|error| Error::ToSqlConversionFailure(Box::new(error)))
 }
 
 fn blob<'row>(row: &'row Row<'_>, column: usize) -> rusqlite::Result<&'row [u8]> {

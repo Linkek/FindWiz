@@ -316,11 +316,9 @@ fn report(report: RebuildReport) -> Output {
 }
 
 fn search(dir: &Path, query: &str, limit: usize) -> Result<Output, ServiceError> {
-    let db = service::configured_db_path(dir)?;
-    let hits = if db.try_exists()? {
-        Index::open_read_only(&db)?.search(query, limit)?
-    } else {
-        Vec::new()
+    let hits = match service::open_search_index(dir)? {
+        Some(index) => index.search(query, limit)?,
+        None => Vec::new(),
     };
     let data: Vec<_> = hits
         .iter()
